@@ -5,27 +5,11 @@
 #include "lora/lora.h"
 
 #include <algorithm>
-#include <atomic>
 #include <cstddef>
 #include <stdexcept>
 
-namespace h3::nn {
+namespace tela::nn {
 namespace {
-
-bool device_has_100kb_smem() {
-  static std::atomic<int> cached[16]{};
-  int dev = 0;
-  if (cudaGetDevice(&dev) != cudaSuccess) return false;
-  if (dev >= 0 && dev < 16) {
-    const int hit = cached[dev].load(std::memory_order_relaxed);
-    if (hit != 0) return hit > 0;
-  }
-  int optin = 0;
-  if (cudaDeviceGetAttribute(&optin, cudaDevAttrMaxSharedMemoryPerBlockOptin, dev) != cudaSuccess) return false;
-  const bool ok = optin >= 99840;
-  if (dev >= 0 && dev < 16) cached[dev].store(ok ? 1 : -1, std::memory_order_relaxed);
-  return ok;
-}
 
 int next_chunk_rows(int r0, int end_row, int base_chunk, int fused_step, const MlpHooks& hooks) noexcept {
   const int rem = end_row - r0;
@@ -71,11 +55,13 @@ void run_mlp(const Mlp& mlp, Ctx& c, detail::NormMode norm_mode, const RmsNorm<_
       fc1.path == fc2.path && (fc2.in_features() % 128 == 0) &&
       (fc1.format == linear::Format::int8 || fc1.w.bias == nullptr);
   constexpr int k_max_fused_branches = 4;
-  auto branch_fusable = [](std::span<const lora::Factors> br) noexcept {
+  auto branch_fusable = [&](std::span<const lora::Factors> br) noexcept {
+    if (!lora::can_branch_down(br, fc1.out_features())) return false;
     int n_active = 0;
     for (const lora::Factors& f : br) {
-      if (f.rank <= 0 || f.scale == 0.f) continue;
-      if (f.rank % 8 != 0 || ++n_active > k_max_fused_branches) return false;
+      if (f.scale == 0.f) continue;
+      if (f.kind != lora::AdapterKind::lora || f.lora.rank <= 0) continue;
+      if (f.lora.rank % 8 != 0 || ++n_active > k_max_fused_branches) return false;
     }
     return true;
   };
@@ -83,12 +69,18 @@ void run_mlp(const Mlp& mlp, Ctx& c, detail::NormMode norm_mode, const RmsNorm<_
                       (fc1.w.rank == 0 || fc1.w.rank == 64);
   const bool sq_256 = fc2.w.group_size == 256 && fc2.w.rank == 32 && (fc1.w.rank == 0 || fc1.w.rank == 32) &&
                       (fc2.w.cols % 256 == 0) && (fc1.w.cols % 256 == 0);
+  const linear::SwiGLUQuantGate sq_gate = linear::swiglu_quant_gate(fc1.format, fc1.path, fc2.w.group_size);
+  const bool sq_hw = sq_gate == linear::SwiGLUQuantGate::ready;
+  const bool sq_int8 = swiglu_shape_ok && sq_hw && fc1.format == linear::Format::int8 && !fc1.has_branch() &&
+                       (fc2.in_features() % 256 == 0) && (fc1.in_features() % 16 == 0);
   const bool sq_format_ok = swiglu_shape_ok && fc1.format == linear::Format::int4 &&
                             fc1.w.group_size == fc2.w.group_size && fc2.w.lora_down != nullptr &&
                             fc1.w.bias == nullptr;
-  const bool sq_capable = sq_format_ok && ((sq_128 && (!fc1.has_branch() && device_has_100kb_smem())) ||
-                                           (sq_256 && branch_fusable(fc1.branch) && device_has_100kb_smem()));
-  const bool sq_fusable = sq_capable && !c.tap.active() && (sq_256 || !fc2.has_branch());
+  const bool sq_capable =
+      mlp.swiglu_quant &&
+      (sq_int8 ||
+       (sq_format_ok && sq_hw && ((sq_128 && !fc1.has_branch()) || (sq_256 && branch_fusable(fc1.branch)))));
+  const bool sq_fusable = sq_capable && !c.tap.active() && (sq_int8 || sq_256 || !fc2.has_branch());
   const bool nvfp4_br_swiglu =
       swiglu_shape_ok && fc1.format == linear::Format::nvfp4 && branch_fusable(fc1.branch);
 
@@ -108,8 +100,11 @@ void run_mlp(const Mlp& mlp, Ctx& c, detail::NormMode norm_mode, const RmsNorm<_
        (!fuse_qnorm || emit_norm || detail::needs_qnorm_tmp(fc1.format, fc1.path, fc1.w)));
   const bool fuse_fc2_gate =
       (out_mode == detail::OutMode::add_gate) && linear::is_quantized(fc2.format) && gate_out->is_ranged();
+  const bool fuse_fc2_add_h =
+      (out_mode == detail::OutMode::add_h) && (fc2.format == linear::Format::bf16) && !fc2.has_branch() &&
+      hooks.post_fc2 == nullptr;
   const bool need_y_tmp =
-      (out_mode == detail::OutMode::add_h) || (out_mode == detail::OutMode::add_gate && !fuse_fc2_gate);
+      (out_mode == detail::OutMode::add_h && !fuse_fc2_add_h) || (out_mode == detail::OutMode::add_gate && !fuse_fc2_gate);
 
   const int end_row = r0_base + total_rows;
   for (int r0 = r0_base; r0 < end_row;) {
@@ -124,7 +119,7 @@ void run_mlp(const Mlp& mlp, Ctx& c, detail::NormMode norm_mode, const RmsNorm<_
     const bool chunk_post_fc2 =
         hooks.post_fc2 != nullptr && chunk_r0 < hooks.post_end && (chunk_r0 + n) > hooks.post_begin;
     const bool use_fused_sq =
-        sq_capable && !chunk_post_fc1 && !chunk_post_fc2 && !c.tap.active() && (sq_256 || !fc2.has_branch());
+        sq_capable && !chunk_post_fc1 && !chunk_post_fc2 && !c.tap.active() && (sq_int8 || sq_256 || !fc2.has_branch());
     const bool use_fused_swiglu =
         use_fused_sq || (swiglu_shape_ok && (!fc1.has_branch() || nvfp4_br_swiglu) && !chunk_post_fc1);
     const bool sq_emit_act = use_fused_sq && fc2.has_branch();
@@ -132,8 +127,11 @@ void run_mlp(const Mlp& mlp, Ctx& c, detail::NormMode norm_mode, const RmsNorm<_
         mlp.act == Activation::swiglu && !use_fused_swiglu &&
         (c.tap.active() || fc2.format == linear::Format::int4 ||
          (fc2.format == linear::Format::nvfp4 && (fc2.has_branch() || chunk_post_fc2)));
+    const bool fuse_gelu_tanh = mlp.act == Activation::gelu_tanh && fc2.format == linear::Format::int8 &&
+                                !c.tap.active() && !fc2.has_branch() && !chunk_post_fc2;
     const linear::Input fc2_in_kind =
         (mlp.act == Activation::swiglu && !use_fused_swiglu && !need_sw_strip) ? linear::Input::swiglu
+        : fuse_gelu_tanh                                                       ? linear::Input::gelu_tanh
                                                                                : linear::Input::plain;
 
     auto norm_tmp = need_norm_tmp ? c.alloc<__nv_bfloat16>(n, in_cols) : Tensor<__nv_bfloat16>{};
@@ -142,7 +140,8 @@ void run_mlp(const Mlp& mlp, Ctx& c, detail::NormMode norm_mode, const RmsNorm<_
         fc1.has_branch()
             ? c.alloc_ws((use_fused_sq || (use_fused_swiglu && nvfp4_br_swiglu))
                              ? lora::down_scratch_bytes(fc1.branch, n)
-                             : lora::branch_scratch_bytes(fc1.branch, n, in_cols, linear::Input::plain, false))
+                             : lora::branch_scratch_bytes(fc1.branch, n, in_cols, linear::Input::plain, false,
+                                                          fc1.out_features()))
             : Workspace{};
     auto fc1_out = (!use_fused_swiglu) ? c.alloc<__nv_bfloat16>(n, fc1.out_features()) : Tensor<__nv_bfloat16>{};
     auto act_buf = ((use_fused_swiglu && !use_fused_sq) || sq_emit_act || need_sw_strip)
@@ -150,16 +149,17 @@ void run_mlp(const Mlp& mlp, Ctx& c, detail::NormMode norm_mode, const RmsNorm<_
                        : Tensor<__nv_bfloat16>{};
     Workspace sq_f32_ws{};
     if (use_fused_sq) {
-      const std::size_t sq_floats =
-          sq_128 ? (std::size_t(n) * fc2.w.rank)
-                 : (std::size_t(fc2.in_features() / 256) * n * fc2.w.rank);
-      sq_f32_ws = c.alloc_ws(sq_floats * sizeof(float));
+      const std::size_t sq_bytes =
+          sq_int8 ? linear::int8::swiglu_quant_scratch_bytes(n, fc2.in_features())
+                  : linear::int4::swiglu_quant_scratch_bytes(n, fc2.in_features(), fc2.w.group_size, fc2.w.rank);
+      sq_f32_ws = c.alloc_ws(sq_bytes);
     }
     auto fc2_ws = c.alloc_ws(detail::coded_bytes_for(fc2.format, fc2.path, fc2_in_kind, n, fc2.in_features(), fc2.w));
     auto fc2_y_tmp = need_y_tmp ? c.alloc<__nv_bfloat16>(n, fc2.out_features()) : Tensor<__nv_bfloat16>{};
     auto fc2_br_ws =
         fc2.has_branch()
-            ? c.alloc_ws(lora::branch_scratch_bytes(fc2.branch, n, fc2.in_features(), fc2_in_kind, fuse_fc2_gate))
+            ? c.alloc_ws(lora::branch_scratch_bytes(fc2.branch, n, fc2.in_features(), fc2_in_kind, fuse_fc2_gate,
+                                                    fc2.out_features()))
             : Workspace{};
     if (c.is_measuring()) continue;
 
@@ -176,21 +176,29 @@ void run_mlp(const Mlp& mlp, Ctx& c, detail::NormMode norm_mode, const RmsNorm<_
                                                k_max_fused_branches, c.stream)
                            : 0;
       __nv_bfloat16* sq_act_out = sq_emit_act ? act_buf.data : nullptr;
-      fc2_in = (fc1.path == linear::Path::w4a8)
-                   ? linear::w4a8::multiply_swiglu_quantize(fc1_in.coded, fc1.w, fc2.w, fc2_ws.data, sq_f32_ws.data,
-                                                            c.stream, sq_branches, n_br, sq_act_out)
-                   : linear::int4::multiply_swiglu_quantize(fc1_in.coded, fc1.w, fc2.w, fc2_ws.data, sq_f32_ws.data,
-                                                            c.stream, sq_branches, n_br, sq_act_out);
+      if (sq_int8) {
+        fc2_in = linear::int8::multiply_swiglu_quantize(fc1_in.coded, fc1.w, fc2_ws.data, sq_f32_ws.data, c.stream,
+                                                        sq_act_out);
+      } else {
+        fc2_in = (fc1.path == linear::Path::w4a8)
+                     ? linear::w4a8::multiply_swiglu_quantize(fc1_in.coded, fc1.w, fc2.w, fc2_ws.data, sq_f32_ws.data,
+                                                              c.stream, sq_branches, n_br, sq_act_out)
+                     : linear::int4::multiply_swiglu_quantize(fc1_in.coded, fc1.w, fc2.w, fc2_ws.data, sq_f32_ws.data,
+                                                              c.stream, sq_branches, n_br, sq_act_out);
+      }
       if (sq_emit_act) fc2_plain = act_buf;
     } else if (use_fused_swiglu) {
       if (c.record_perf) {
-        const char* sq_reason = c.tap.active()                         ? "hessian_capture"
+        const char* sq_reason = !mlp.swiglu_quant                      ? "user"
+                                : c.tap.active()                       ? "hessian_capture"
                                 : fc2.has_branch()                     ? "branch_lora"
                                 : chunk_post_fc2                       ? "ref_lora"
+                                : !sq_hw                               ? linear::swiglu_quant_gate_tag(sq_gate)
                                 : (fc1.format != linear::Format::int4) ? "mode"
                                                                        : "group_rank";
-        perf::state().swiglu_quant.hit(
-            false, sq_reason, fc1.format == linear::Format::int4 && !c.tap.active() && (sq_256 || !fc2.has_branch()) && !chunk_post_fc2);
+        perf::state().swiglu_quant.hit(false, sq_reason,
+                                       mlp.swiglu_quant && fc1.format == linear::Format::int4 && sq_hw &&
+                                           !c.tap.active() && (sq_256 || !fc2.has_branch()) && !chunk_post_fc2);
       }
       if (fc1.format == linear::Format::nvfp4 && fc1.has_branch()) {
         linear::SwiGLUBranch br[k_max_fused_branches]{};
@@ -213,21 +221,24 @@ void run_mlp(const Mlp& mlp, Ctx& c, detail::NormMode norm_mode, const RmsNorm<_
         perf::state().swiglu_quant.hit(false, sq_reason, !fc1.has_branch() && !chunk_post_fc1);
       }
       linear::multiply(fc1.format, fc1.path, fc1_in.coded, fc1.w, fc1_out.data, c.stream);
-      if (fc1.has_branch())
-        lora::branch(fc1.branch, linear::Input::plain, fc1_in.plain.data, n, in_cols, fc1_out.data,
-                     fc1_br_ws.data, c.stream);
+      const bool branch_act = need_sw_strip && !chunk_post_fc1 && fc1.has_branch() &&
+                              lora::try_branch_swiglu(fc1.branch, fc1_in.plain.data, n, in_cols, fc1_out.data,
+                                                      act_buf.data, fc1_br_ws.data, c.stream, fc1.out_features());
+      if (fc1.has_branch() && !branch_act)
+        lora::branch(fc1.branch, linear::Input::plain, fc1_in.plain.data, n, in_cols, fc1_out.data, fc1_br_ws.data,
+                     c.stream, fc1.out_features());
       if (chunk_post_fc1)
         detail::emit_post(hooks.post_fc1_pre_act, hooks.post_ctx, hooks.post_begin, hooks.post_end,
                           chunk_r0, n, fc1_out, nullptr, fc1_in.plain, linear::Input::plain, c.stream);
       if (mlp.act == Activation::swiglu) {
         if (need_sw_strip) {
-          lora::swiglu_strip(fc1_out.data, 0, n, fc2.in_features(), act_buf.data, c.stream);
+          if (!branch_act) norm::swiglu_strip(fc1_out.data, 0, n, fc2.in_features(), act_buf.data, c.stream);
           fc2_plain = act_buf;
         } else {
           fc2_plain = fc1_out;
         }
       } else {
-        run_activation_inplace(mlp.act, fc1_out, c.stream);
+        if (!fuse_gelu_tanh) run_activation_inplace(mlp.act, fc1_out, c.stream);
         fc2_plain = fc1_out;
       }
       if (c.tap.active() && fc2_in_kind == linear::Input::plain)

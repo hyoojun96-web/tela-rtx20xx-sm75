@@ -4,6 +4,7 @@
 #include "int8_oracle.h"
 #include "kernels/linear/linear.h"
 #include "lora/lora.h"
+#include "models/h3/lora_policy.h"
 #include "models/h3/dit.h"
 
 #include <algorithm>
@@ -17,7 +18,7 @@
 
 namespace {
 
-using namespace h3;
+using namespace tela;
 using check::require;
 using linear::Format;
 using oracle::Buffer;
@@ -194,25 +195,135 @@ void check_alpha(const Safetensors& pika_file, cudaStream_t stream) {
   const TensorView alpha_view{Dtype::f32, {}, reinterpret_cast<const std::byte*>(&alpha), sizeof alpha};
   const std::filesystem::path file = std::filesystem::temp_directory_path() / "p10_alpha.safetensors";
   write_safetensors(file, std::vector<std::pair<std::string, TensorView>>{{key + ".lora_A.weight", a}, {key + ".lora_B.weight", b}, {key + ".alpha", alpha_view}});
-  const lora::Stack stack = lora::open(std::vector<lora::File>{{file, 2.f}}, model::linears());
+  const lora::Stack stack = lora::open(std::vector<lora::File>{{file, 2.f}}, model::linears(), model::lora_policy());
   require(lora::factor_bytes(stack, lora::Apply::branch, key) == 0, "a fold file counted for the branch list");
   Buffer<std::uint8_t> memory(lora::factor_bytes(stack, lora::Apply::fold, key));
   const std::vector<lora::Factors> factors = lora::read_factors(stack, lora::Apply::fold, key, memory.pointer, stream);
   CUDA_CHECK(cudaStreamSynchronize(stream));
-  require(factors.size() == 1 && factors[0].rank == 128, "alpha file: one factor of rank 128 expected");
+  require(factors.size() == 1 && factors[0].lora.rank == 128, "alpha file: one factor of rank 128 expected");
   require(factors[0].scale == 0.5f, "alpha file: scale is not strength * alpha / rank = 0.5, it is " + std::to_string(factors[0].scale));
   std::vector<std::uint8_t> back(std::max(a.bytes, b.bytes));
-  CUDA_CHECK(cudaMemcpy(back.data(), factors[0].a, a.bytes, cudaMemcpyDeviceToHost));
+  CUDA_CHECK(cudaMemcpy(back.data(), factors[0].lora.a, a.bytes, cudaMemcpyDeviceToHost));
   require(std::memcmp(back.data(), a.data, a.bytes) == 0, "alpha file: lora_A on the device is not the file's");
-  CUDA_CHECK(cudaMemcpy(back.data(), factors[0].b, b.bytes, cudaMemcpyDeviceToHost));
+  CUDA_CHECK(cudaMemcpy(back.data(), factors[0].lora.b, b.bytes, cudaMemcpyDeviceToHost));
   require(std::memcmp(back.data(), b.data, b.bytes) == 0, "alpha file: lora_B on the device is not the file's");
   std::filesystem::remove(file);
+}
+
+void test_fold_tc_parity() {
+  auto stream = gpu::Stream::create(false, true);
+  auto round_bf16 = [](float x) { return __bfloat162float(__float2bfloat16_rn(x)); };
+  const struct {
+    int rows, cols, rank, row_off, out_rows;
+  } cases[] = {
+      {256, 256, 64, 0, 256},
+      {512, 384, 64, 128, 256},
+      {3072, 3072, 64, 0, 3072},
+      {9216, 3072, 64, 0, 9216},
+      {12288, 3072, 64, 0, 12288},
+  };
+  Buffer<std::byte> scratch(std::size_t(64) << 20);
+  double total_4lin_ms = 0.0;
+  for (std::size_t ci = 0; ci < std::size(cases); ++ci) {
+    const auto& c = cases[ci];
+    const std::size_t wn = std::size_t(c.rows) * c.cols;
+    const std::size_t an = std::size_t(c.rank) * c.cols;
+    const std::size_t bn = std::size_t(c.out_rows) * c.rank;
+    std::vector<float> hw(wn);
+    std::vector<__nv_bfloat16> ha(an), hb(bn);
+    std::uint32_t rng = 0x9e3779b9u + std::uint32_t(ci * 17);
+    auto next_f = [&]() {
+      rng ^= rng << 13;
+      rng ^= rng >> 17;
+      rng ^= rng << 5;
+      return (float(rng & 0xffffu) / 32768.f - 1.f) * 0.25f;
+    };
+    for (float& v : hw) v = round_bf16(next_f());
+    for (__nv_bfloat16& v : ha) v = __float2bfloat16_rn(next_f());
+    for (__nv_bfloat16& v : hb) v = __float2bfloat16_rn(next_f());
+    const float scale = 0.75f;
+
+    Buffer<float> dw(wn);
+    Buffer<__nv_bfloat16> da(an), db(bn);
+    CUDA_CHECK(cudaMemcpy(dw.pointer, hw.data(), wn * sizeof(float), cudaMemcpyHostToDevice));
+    CUDA_CHECK(cudaMemcpy(da.pointer, ha.data(), an * sizeof(__nv_bfloat16), cudaMemcpyHostToDevice));
+    CUDA_CHECK(cudaMemcpy(db.pointer, hb.data(), bn * sizeof(__nv_bfloat16), cudaMemcpyHostToDevice));
+    const lora::Factors f = lora::Factors::make_lora(da.pointer, db.pointer, c.rank, c.out_rows, scale, scale, 1.f, c.row_off);
+    const lora::Factors arr[1] = {f};
+
+    lora::fold(dw.pointer, c.rows, c.cols, arr, stream, scratch.pointer, scratch.count);
+    CUDA_CHECK(cudaStreamSynchronize(stream));
+
+    if (ci < 2) {
+      const std::vector<float> got = dw.download();
+      double mse = 0.0, peak = 0.0;
+      std::size_t exact = 0;
+      for (int r = 0; r < c.rows; ++r) {
+        for (int col = 0; col < c.cols; ++col) {
+          const std::size_t idx = std::size_t(r) * c.cols + col;
+          float want = hw[idx];
+          if (r >= c.row_off && r < c.row_off + c.out_rows) {
+            float sum = 0.f;
+            const int br = r - c.row_off;
+            for (int k = 0; k < c.rank; ++k)
+              sum += __bfloat162float(hb[std::size_t(br) * c.rank + k]) * __bfloat162float(ha[std::size_t(k) * c.cols + col]);
+            want = round_bf16(round_bf16(want) + round_bf16(scale * round_bf16(sum)));
+          }
+          const double d = double(got[idx]) - double(want);
+          mse += d * d;
+          peak = std::max(peak, std::abs(double(want)));
+          if (got[idx] == want) ++exact;
+        }
+      }
+      mse /= double(wn);
+      const double psnr = mse == 0.0 ? 999.0 : 10.0 * std::log10((peak * peak) / mse);
+      std::printf("lora_fold tc_parity [%dx%d r=%d off=%d..%d]: exact=%.4f%% PSNR=%.2f dB\n",
+                  c.rows, c.cols, c.rank, c.row_off, c.row_off + c.out_rows, 100.0 * double(exact) / double(wn), psnr);
+      require(psnr >= 60.0, "lora::fold TC parity PSNR below 60 dB: " + std::to_string(psnr));
+    } else {
+      if (ci == 2) {
+        const std::vector<float> got = dw.download();
+        double diff_sq = 0.0, ref_sq = 0.0;
+        for (int r = 0; r < c.rows; r += 32) {
+          for (int col = 0; col < c.cols; col += 16) {
+            const std::size_t idx = std::size_t(r) * c.cols + col;
+            double sum = 0.0;
+            for (int k = 0; k < c.rank; ++k)
+              sum += double(__bfloat162float(hb[std::size_t(r) * c.rank + k])) *
+                     double(__bfloat162float(ha[std::size_t(k) * c.cols + col]));
+            const double want = double(round_bf16(round_bf16(hw[idx]) + round_bf16(scale * round_bf16(float(sum)))));
+            const double d = double(got[idx]) - want;
+            diff_sq += d * d;
+            ref_sq += want * want;
+          }
+        }
+        const double rel = std::sqrt(diff_sq / std::max(ref_sq, 1e-12));
+        std::printf("lora_fold tc_parity [%dx%d r=%d]: sampled rel_l2=%.3e\n", c.rows, c.cols, c.rank, rel);
+        require(rel < 5e-3, "lora::fold 3072x3072 TC parity rel_l2 exceeded 5e-3: " + std::to_string(rel));
+      }
+      cudaEvent_t t0, t1;
+      CUDA_CHECK(cudaEventCreate(&t0));
+      CUDA_CHECK(cudaEventCreate(&t1));
+      CUDA_CHECK(cudaEventRecord(t0, stream));
+      lora::fold(dw.pointer, c.rows, c.cols, arr, stream, scratch.pointer, scratch.count);
+      CUDA_CHECK(cudaEventRecord(t1, stream));
+      CUDA_CHECK(cudaEventSynchronize(t1));
+      float ms = 0.f;
+      CUDA_CHECK(cudaEventElapsedTime(&ms, t0, t1));
+      CUDA_CHECK(cudaEventDestroy(t0));
+      CUDA_CHECK(cudaEventDestroy(t1));
+      std::printf("lora_fold tc_bench [%dx%d r=%d]: %.3f ms\n", c.rows, c.cols, c.rank, ms);
+      total_4lin_ms += (ci == 4 ? 2.0 : 1.0) * double(ms);
+    }
+  }
+  std::printf("lora_fold 50-block projected TC kernel time (4 linears/block, r=64): %.1f ms\n", total_4lin_ms * 50.0);
 }
 
 }  // namespace
 
 int main() {
   return test_gpu::run("model_lora_fold", [] {
+    test_fold_tc_parity();
     for (const auto& path : {pika, slider})
       if (!std::filesystem::exists(path)) throw check::Skip{"missing " + path.string()};
     const Safetensors merged(check::data(std::string(capture) + "/weights.safetensors"));
@@ -224,7 +335,8 @@ int main() {
     const std::vector<Set> all = sets();
     const std::vector<lora::Linear> model_linears = model::linears();
     std::vector<lora::Stack> stacks;
-    for (const Set& set : all) stacks.push_back(lora::open(set.files, model_linears));
+    stacks.reserve(all.size());
+    for (const Set& set : all) stacks.push_back(lora::open(set.files, model_linears, model::lora_policy()));
     check_alpha(Safetensors(pika), stream);
 
     std::string failures;

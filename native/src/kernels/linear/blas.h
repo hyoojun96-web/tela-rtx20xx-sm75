@@ -6,9 +6,11 @@
 #include <cstddef>
 #include <cstdint>
 
-namespace h3::linear {
+namespace tela::linear {
 
 std::size_t device_l2_bytes(int dev = -1);
+int device_sm(int dev = -1);
+int device_smem_optin_bytes(int dev = -1);
 
 struct DenseGemm {
   const void* w = nullptr;
@@ -28,6 +30,7 @@ struct DenseGemm {
   void* workspace = nullptr;
   std::size_t workspace_bytes = 0;
   std::int64_t ldw = 0;
+  std::int64_t stride_w = 0;
   bool trans_w = true;
   bool trans_x = false;
 };

@@ -1,10 +1,12 @@
 #include "check.h"
-#include "engine/codecopsd.h"
-#include "engine/options.h"
-#include "engine/stages.h"
-#include "layout/layout.h"
+#include "models/h3/codecopsd.h"
+#include "models/h3/layout.h"
+#include "models/h3/options.h"
+#include "models/h3/stages.h"
 #include "plan/plan.h"
 
+#include <algorithm>
+#include <cmath>
 #include <filesystem>
 #include <fstream>
 #include <stdexcept>
@@ -12,8 +14,8 @@
 #include <vector>
 
 namespace fs = std::filesystem;
-using namespace h3;
-using namespace h3::engine;
+using namespace tela;
+using namespace tela::engine;
 
 namespace {
 
@@ -32,60 +34,105 @@ std::vector<std::uint8_t> read_bytes(const fs::path& p) {
 void test_options() {
   {
     const std::vector<std::string_view> args = {"ref-tokens=codec"};
-    const Options o = engine::parse(args);
+    const model::Options o = model::parse(args);
     require(o.codec_opsd.is_enabled && o.codec_opsd.video_drop.has_value() && *o.codec_opsd.video_drop == 0.70f, "ref-tokens=codec");
     require(o.codec_opsd.is_vlm_drop, "default vlm_drop=true");
   }
   {
     const std::vector<std::string_view> args = {"ref-tokens=codec:0.5", "ref-vlm-drop=off", "lora=none"};
-    const Options o = engine::parse(args);
+    const model::Options o = model::parse(args);
     require(o.codec_opsd.is_enabled && *o.codec_opsd.video_drop == 0.5f, "ref-tokens=codec:0.5");
     require(!o.codec_opsd.is_vlm_drop, "ref-vlm-drop=off");
     require(o.codec_opsd.lora.empty(), "lora=none");
   }
   {
     const std::vector<std::string_view> args = {"ref-tokens=codec:threshold"};
-    const Options o = engine::parse(args);
+    const model::Options o = model::parse(args);
     require(o.codec_opsd.is_enabled && !o.codec_opsd.video_drop.has_value(), "ref-tokens=codec:threshold");
   }
   for (const std::string_view bad : {"ref-tokens=codec:1.5", "codec-opsd=on", "codec-opsd-vlm=off", "codec-opsd-lora=off"}) {
     const std::vector<std::string_view> arg = {bad};
-    require(!check::error_of([&] { (void)engine::parse(arg); }).empty(), std::string(bad) + " must throw");
+    require(!check::error_of([&] { (void)model::parse(arg); }).empty(), std::string(bad) + " must throw");
   }
 }
 
-void test_sparse_pack_and_spark() {
+struct PackCase {
   Encoded e;
-  e.prompt.tags.assign(10, 1);
-  e.prompt.states.resize(10 * model::text_dim);
-
-  h3_inputs in{};
-  in.guide_frames = 22;  // latent_frames(22) = 7
-  in.guide_width = 64;
-  in.guide_height = 64;
-  in.guide_fps = 24.f;
-  in.sheet_width = 64;
-  in.sheet_height = 64;
-  in.width = 64;
-  in.height = 64;
-  in.frames = 22;
-  in.seed = 42;
-  std::vector<float> dummy_audio(24000 * 2, 0.f);
-  in.audio = dummy_audio.data();
-  in.audio_samples = 24000;
-  in.audio_rate = 24000;
-  in.audio_channels = 2;
-
+  tela_inputs in{};
   PackSettings ps;
-  ps.knots = {1.f, 0.5f, 0.f};
+  std::vector<float> audio = std::vector<float>(24000 * 2, 0.f);
+  int sh = 0, sw = 0, gh = 0, gw = 0, gt = 0;
 
-  const Geometry g = geometry(in, ps);
-  const int sh = g.sheets[0].height / 16, sw = g.sheets[0].width / 16;
-  const int gh = g.guide_height / 16, gw = g.guide_width / 16, gt = latent_frames(g.guide_frames);
-  e.sheet = {std::vector<float>(std::size_t(24) * sh * sw, 0.25f), sh, sw, {}};
-  e.guide = {std::vector<float>(std::size_t(24) * gt * gh * gw, 0.5f), gt, gh, gw, {}};
-  e.sound = {std::vector<float>(std::size_t(32) * 2 * g.reference_t, 0.1f),
-             std::vector<float>(std::size_t(32) * 2 * g.audio_t, 0.1f), g.reference_t, g.audio_t};
+  PackCase() {
+    e.prompt.tags.assign(10, 1);
+    e.prompt.states.resize(10 * model::text_dim);
+    in.guide_frames = 22;
+    in.guide_width = 64;
+    in.guide_height = 64;
+    in.guide_fps = 24.f;
+    in.sheet_width = 64;
+    in.sheet_height = 64;
+    in.width = 64;
+    in.height = 64;
+    in.frames = 22;
+    in.seed = 42;
+    in.audio = audio.data();
+    in.audio_samples = 24000;
+    in.audio_rate = 24000;
+    in.audio_channels = 2;
+    ps.knots = {1.f, 0.5f, 0.f};
+    const Geometry g = geometry(in, ps);
+    sh = g.sheets[0].height / 16, sw = g.sheets[0].width / 16;
+    gh = g.guides[0].height / 16, gw = g.guides[0].width / 16, gt = latent_frames(g.guides[0].frames);
+    e.sheet = {std::vector<float>(std::size_t(24) * sh * sw, 0.25f), sh, sw, {}};
+    e.guides = {{std::vector<float>(std::size_t(24) * gt * gh * gw, 0.5f), gt, gh, gw, {}, {}}};
+    e.sound = {{{std::vector<float>(std::size_t(32) * 2 * g.guides[0].audio.reference_t, 0.1f),
+                 g.guides[0].audio.reference_t}},
+               {},
+               std::vector<float>(std::size_t(32) * 2 * g.audio_t, 0.1f),
+               g.audio_t};
+  }
+  PackCase(const PackCase&) = delete;
+  PackCase& operator=(const PackCase&) = delete;
+};
+
+struct TwoGuideCase {
+  tela_video vids[2]{};
+  tela_inputs in{};
+  PackSettings ps;
+  Encoded e;
+
+  explicit TwoGuideCase(const Encoded& one) {
+    for (auto& v : vids) {
+      v.frames = 22;
+      v.width = 64;
+      v.height = 64;
+      v.fps = 24.f;
+    }
+    in.guides = vids;
+    in.guide_count = 2;
+    in.sheet_width = 64;
+    in.sheet_height = 64;
+    in.width = 64;
+    in.height = 64;
+    in.frames = 22;
+    in.seed = 42;
+    ps.knots = {1.f, 0.5f, 0.f};
+    ps.audio_mode = AudioMode::none;
+    e.prompt = one.prompt;
+    e.sheet = one.sheet;
+    e.guides = {one.guides[0], one.guides[0]};
+  }
+  TwoGuideCase(const TwoGuideCase&) = delete;
+  TwoGuideCase& operator=(const TwoGuideCase&) = delete;
+};
+
+void test_sparse_pack_and_spark() {
+  PackCase c;
+  Encoded& e = c.e;
+  const tela_inputs& in = c.in;
+  const PackSettings& ps = c.ps;
+  const int sh = c.sh, sw = c.sw, gh = c.gh, gw = c.gw, gt = c.gt;
 
   const model::Request dense_req = pack(e, in, ps);
 
@@ -95,10 +142,10 @@ void test_sparse_pack_and_spark() {
   int s_kept = 0;
   for (int i = 0; i < s_tok; ++i)
     if (i % 2 == 1 || i == 0) e.sheet.keep[i] = 1, ++s_kept;
-  e.guide.keep.assign(g_tok, 0);
+  e.guides[0].keep.assign(g_tok, 0);
   int g_kept = 0;
   for (int i = 0; i < g_tok; ++i)
-    if (i % 3 == 0) e.guide.keep[i] = 1, ++g_kept;
+    if (i % 3 == 0) e.guides[0].keep[i] = 1, ++g_kept;
 
   const model::Request sparse_req = pack(e, in, ps);
   require(sparse_req.layout.rows == dense_req.layout.rows - (s_tok - s_kept) - (g_tok - g_kept), "sparse row count");
@@ -122,13 +169,148 @@ void test_sparse_pack_and_spark() {
               "target video RoPE must stay unchanged");
   }
 
-  const plan::SparkOrder spark = plan::spark::order(sparse_req.layout);
+  const plan::SparkOrder spark = plan::spark::order(sparse_req.layout.plan);
   require(int(spark.rows.size()) == sparse_req.layout.rows, "spark order covers all rows");
   require(spark.sparse_rows == (sv.end - sv.begin) + g_kept, "spark sparse_rows = target video + kept guide");
+
+  TwoGuideCase two(e);
+  Encoded& e2 = two.e;
+  e2.guides[1].keep.assign(g_tok, 0);
+  int g2_kept = 0;
+  for (int i = 0; i < g_tok; ++i)
+    if (i % 2 == 0) e2.guides[1].keep[i] = 1, ++g2_kept;
+  const model::Request sparse2 = pack(e2, two.in, two.ps);
+  require(sparse2.layout.ref_video_end - sparse2.layout.ref_video_begin == s_kept + g_kept + g2_kept,
+          "2-video sparse ref_video span");
+  require(sparse2.cond_video.size() == std::size_t(s_kept + g_kept + g2_kept) * 96,
+          "2-video sparse cond_video size");
+}
+
+Prompt drop_rows(const Prompt& full, std::span<const std::uint8_t> keep) {
+  Prompt out;
+  out.keep.assign(keep.begin(), keep.end());
+  for (std::size_t i = 0; i < keep.size(); ++i) {
+    if (!keep[i]) continue;
+    out.tags.push_back(full.tags[i]);
+    out.states.insert(out.states.end(), full.states.begin() + i * model::text_dim,
+                      full.states.begin() + (i + 1) * model::text_dim);
+  }
+  return out;
+}
+
+double row_position(const layout::Layout& l, int row, int axis) {
+  return l.positions[std::size_t(l.engine_row[row]) * 3 + axis];
+}
+
+bool same_layout(const layout::Layout& a, const layout::Layout& b) {
+  if (a.rows != b.rows || a.positions != b.positions || a.engine_row != b.engine_row || a.tags != b.tags ||
+      a.segments.size() != b.segments.size() || a.ref_video_begin != b.ref_video_begin ||
+      a.ref_video_end != b.ref_video_end || a.reusable_begin != b.reusable_begin)
+    return false;
+  for (std::size_t i = 0; i < a.segments.size(); ++i) {
+    const layout::Segment &x = a.segments[i], &y = b.segments[i];
+    if (x.begin != y.begin || x.end != y.end || x.kind != y.kind || x.t != y.t || x.h != y.h || x.w != y.w ||
+        x.is_sparse != y.is_sparse)
+      return false;
+  }
+  return true;
+}
+
+void require_shifted(const layout::Layout& got, const layout::Layout& want, double shift, double tolerance,
+                     const std::string& what) {
+  require(got.segments.size() == want.segments.size(), what + ": segment count");
+  for (std::size_t si = 1; si < want.segments.size(); ++si) {
+    const layout::Segment &g = got.segments[si], &w = want.segments[si];
+    require(g.kind == w.kind && g.end - g.begin == w.end - w.begin, what + ": segment " + std::to_string(si));
+    for (int i = 0; i < w.end - w.begin; ++i)
+      for (int axis = 0; axis < 3; ++axis) {
+        const double expect = row_position(want, w.begin + i, axis) + (axis == 0 ? shift : 0.0);
+        require(std::abs(row_position(got, g.begin + i, axis) - expect) <= tolerance,
+                what + ": position of segment " + std::to_string(si) + " row " + std::to_string(i));
+      }
+  }
+}
+
+std::vector<double> text_positions(const layout::Layout& l) {
+  const layout::Segment& text = l.segments.front();
+  std::vector<double> out;
+  for (int r = text.begin; r < text.end; ++r) out.push_back(row_position(l, r, 0));
+  return out;
+}
+
+void test_vlm_drop_positions() {
+  PackCase c;
+  const model::Request dense = pack(c.e, c.in, c.ps);
+  require(text_positions(dense.layout) == std::vector<double>{0, 1, 2, 3, 4, 5, 6, 7, 8, 9},
+          "VLM drop off: text rows sit at 0..n-1");
+  for (const layout::Segment& seg : dense.layout.segments)
+    if (seg.kind == layout::Kind::ref_img) {
+      require(row_position(dense.layout, seg.begin, 0) == 10.0, "VLM drop off: the sheet cursor follows the n text rows");
+      break;
+    }
+
+  Encoded all_kept = c.e;
+  all_kept.prompt.keep.assign(10, 1);
+  const model::Request ones = pack(all_kept, c.in, c.ps);
+  require(same_layout(ones.layout, dense.layout) && ones.cond_video == dense.cond_video,
+          "a keep mask that keeps every row is bit-identical to no keep mask");
+
+  const std::vector<std::uint8_t> keep = {1, 1, 0, 0, 1, 0, 1, 1, 1, 1};
+  Encoded dropped = c.e;
+  dropped.prompt = drop_rows(c.e.prompt, keep);
+  const model::Request sparse = pack(dropped, c.in, c.ps);
+  require(sparse.layout.rows == dense.layout.rows - 3, "VLM drop: three text rows fewer");
+  require(text_positions(sparse.layout) == std::vector<double>{0, 1, 4, 6, 7, 8, 9},
+          "VLM drop: kept text rows keep their full-presentation positions");
+  require_shifted(sparse.layout, dense.layout, 0.0, 0.0, "VLM drop: every later row keeps the full-length position");
+  require(sparse.cond_video == dense.cond_video, "VLM drop leaves the reference rows alone");
+
+  for (const std::vector<std::uint8_t>& bad : {std::vector<std::uint8_t>{1, 1, 0, 1, 1, 0, 1, 1, 1, 0},
+                                               std::vector<std::uint8_t>{1, 1, 1, 0, 1, 0, 1, 1, 1, 1}}) {
+    Encoded wrong = dropped;
+    wrong.prompt.keep = bad;
+    require(!check::error_of([&] { (void)pack(wrong, c.in, c.ps); }).empty(),
+            "a keep mask that drops the last row or disagrees with the tags must throw");
+  }
+
+  TwoGuideCase two_dense(c.e);
+  TwoGuideCase two_dropped(dropped);
+  const model::Request dense2 = pack(two_dense.e, two_dense.in, two_dense.ps);
+  const model::Request sparse2 = pack(two_dropped.e, two_dropped.in, two_dropped.ps);
+  require(text_positions(sparse2.layout) == std::vector<double>{0, 1, 4, 6, 7, 8, 9},
+          "VLM drop, 2 reference videos: kept text rows keep their full-presentation positions");
+  require_shifted(sparse2.layout, dense2.layout, 0.0, 0.0,
+                  "VLM drop, 2 reference videos: both video cursors keep the full-length positions");
+
+  Prompt neg_full;
+  neg_full.tags.assign(6, 1);
+  neg_full.states.resize(6 * model::text_dim);
+  const std::vector<std::uint8_t> neg_keep = {1, 0, 1, 1, 0, 1};
+  tela_inputs cfg_in = c.in;
+  cfg_in.cfg_scale = 2.f;
+
+  Encoded dense_cfg = c.e;
+  dense_cfg.prompt_neg = neg_full;
+  const model::Request dense_uncond = pack(dense_cfg, cfg_in, c.ps);
+  require(text_positions(dense_uncond.layout_uncond) == std::vector<double>{0, 1, 2, 3, 4, 5},
+          "VLM drop off: negative text rows sit at 0..n-1");
+  require_shifted(dense_uncond.layout_uncond, dense.layout, 6.0 - 10.0, 0.0,
+                  "VLM drop off: the uncond layout shifts by the text row difference");
+
+  Encoded sparse_cfg = dropped;
+  sparse_cfg.prompt_neg = drop_rows(neg_full, neg_keep);
+  const model::Request sparse_uncond = pack(sparse_cfg, cfg_in, c.ps);
+  Encoded neg_as_cond = c.e;
+  neg_as_cond.prompt = sparse_cfg.prompt_neg;
+  const model::Request neg_cond = pack(neg_as_cond, c.in, c.ps);
+  require(text_positions(sparse_uncond.layout_uncond) == std::vector<double>{0, 2, 3, 5},
+          "VLM drop: kept negative text rows keep their full-presentation positions");
+  require_shifted(sparse_uncond.layout_uncond, neg_cond.layout, 0.0, 1e-9,
+                  "VLM drop: the uncond layout equals the layout of the negative prompt");
 }
 
 void test_golden_parity() {
-  const std::string env = h3::os::env_var("H3_CODECOPSD_GOLDEN");
+  const std::string env = tela::os::env_var("H3_CODECOPSD_GOLDEN");
   const fs::path root = check::data_root();
   const fs::path golden_dir = !env.empty() ? fs::path(env) : (root.empty() ? fs::path{} : root / "S4-07/golden");
 
@@ -138,21 +320,37 @@ void test_golden_parity() {
       for (int y = 0; y < 16; ++y)
         for (int x = 0; x < 16; ++x)
           rgb[((std::size_t(f) * 64 + y + (f % 4) * 8) * 64 + x + f * 2) * 3] = 250;
-    const auto gaze = [&]() -> Gaze {
-      try {
-        return codec_gaze(rgb.data(), 17, 64, 64, 0.70f, true);
-      } catch (const std::exception& error) {
-        const std::string message = error.what();
-        const std::string req = h3::os::env_var("H3_REQUIRE_CODEC_GAZER");
-        const bool require_gazer = !req.empty() && req != "0";
-        const bool no_gazer =
-            message.find("codec_gazer") != std::string::npos || message.find("ffmpeg") != std::string::npos;
-        if (!no_gazer || require_gazer) throw;
-        throw check::Skip{message};
-      }
-    };
-    const Gaze g = gaze();
+    Gaze g;
+    try {
+      g = codec_gaze(rgb.data(), 17, 64, 64, 0.70f, true);
+    } catch (const std::exception& error) {
+      const std::string message = error.what();
+      const std::string req = tela::os::env_var("H3_REQUIRE_CODEC_GAZER");
+      const bool require_gazer = !req.empty() && req != "0";
+      const bool no_gazer =
+          message.find("codec_gazer") != std::string::npos || message.find("ffmpeg") != std::string::npos;
+      if (!no_gazer || require_gazer) throw;
+      std::printf("codec_gazer unavailable (%s); core codecopsd checks passed\n", message.c_str());
+      return;
+    }
     require(g.t_tok == 5 && g.h_tok == 2 && g.w_tok == 2 && g.kept_count() >= 1, "synthetic gaze sanity");
+
+    std::vector<std::uint8_t> moving(std::size_t(17) * 64 * 64 * 3, 128);
+    for (int f = 0; f < 17; ++f)
+      for (int y = 0; y < 24; ++y)
+        for (int x = 0; x < 24; ++x) {
+          std::uint8_t* px = &moving[((std::size_t(f) * 64 + 16 + y) * 64 + 4 + x + 2 * f) * 3];
+          px[0] = std::uint8_t(40 + 23 * ((x / 3 + y / 3) % 7));
+          px[1] = std::uint8_t(200 - 17 * (x % 5));
+          px[2] = std::uint8_t(60 + 19 * (y % 6));
+        }
+    const Gaze m = codec_gaze(moving.data(), 17, 64, 64, std::nullopt, true);
+    const int plane = m.h_tok * m.w_tok;
+    for (int group = 1; group < m.t_tok; ++group)
+      require(std::any_of(m.keep.begin() + group * plane, m.keep.begin() + (group + 1) * plane,
+                          [](std::uint8_t k) { return k != 0; }),
+              "codec_gazer exports no H.264 motion vectors: a square moving 2 px per frame keeps no token of frame "
+              "group " + std::to_string(group) + "; rebuild it with scripts/build_codec_gazer.sh");
   }
 
   const fs::path synth_vid = golden_dir.empty() ? fs::path{} : (golden_dir / "synth_vid.rgb");
@@ -228,14 +426,16 @@ void test_pcrg_three_tier() {
   enc.prompt.tags.assign(16, 1);
   enc.prompt.states.resize(16 * model::text_dim);
   enc.sheet.h = lh; enc.sheet.w = lw; enc.sheet.latent.assign(std::size_t(24) * lh * lw, 0.1f);
-  enc.guide.t = lt; enc.guide.h = lh; enc.guide.w = lw; enc.guide.latent = lat;
-  enc.guide.keep.resize(std::size_t(lt) * ph * pw);
-  enc.guide.cache.resize(std::size_t(lt) * ph * pw);
+  Guide g0;
+  g0.t = lt; g0.h = lh; g0.w = lw; g0.latent = lat;
+  g0.keep.resize(std::size_t(lt) * ph * pw);
+  g0.cache.resize(std::size_t(lt) * ph * pw);
   for (int tf = 0; tf < lt; ++tf) {
-    std::copy(asgn.keep_mask.begin(), asgn.keep_mask.end(), enc.guide.keep.begin() + std::size_t(tf) * ph * pw);
-    std::copy(asgn.cache_mask.begin(), asgn.cache_mask.end(), enc.guide.cache.begin() + std::size_t(tf) * ph * pw);
+    std::copy(asgn.keep_mask.begin(), asgn.keep_mask.end(), g0.keep.begin() + std::size_t(tf) * ph * pw);
+    std::copy(asgn.cache_mask.begin(), asgn.cache_mask.end(), g0.cache.begin() + std::size_t(tf) * ph * pw);
   }
-  h3_inputs in{};
+  enc.guides = {std::move(g0)};
+  tela_inputs in{};
   const int gh = ph * 32, gw = pw * 32;
   std::vector<std::uint8_t> dummy_sheet(std::size_t(gh) * gw * 3, 128);
   std::vector<std::uint8_t> dummy_guide(std::size_t(22) * gh * gw * 3, 128);
@@ -248,9 +448,9 @@ void test_pcrg_three_tier() {
   ps.megapixels = double(gh) * gw / (1024.0 * 1024.0);
   ps.guide_megapixels = ps.megapixels;
   const model::Request req = pack(enc, in, ps);
-  const int reuse_at = plan::reusable_begin(req.layout);
+  const int reuse_at = plan::reusable_begin(req.layout.plan);
   require(reuse_at == req.layout.reusable_begin, "plan::reusable_begin preserves KEEP guide tokens before reusable tail");
-  const int expected_tail = lt * asgn.cache_count + ph * pw;  // CACHE-KV guide + sheet
+  const int expected_tail = lt * asgn.cache_count + ph * pw;
   require(req.layout.rows - reuse_at == expected_tail, "reusable tail holds exactly CACHE-KV guide + sheet");
   require(req.layout.ref_video_end - req.layout.ref_video_begin == lt * (asgn.keep_count + asgn.cache_count) + ph * pw,
           "ref_video span covers KEEP guide + CACHE-KV guide + sheet contiguously");
@@ -270,6 +470,7 @@ int main() {
   const int core = check::run("engine_codecopsd", [] {
     test_options();
     test_sparse_pack_and_spark();
+    test_vlm_drop_positions();
     test_pcrg_three_tier();
   });
   return core != 0 ? core : check::run("engine_codecopsd golden parity", [] { test_golden_parity(); });

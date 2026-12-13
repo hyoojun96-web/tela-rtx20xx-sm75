@@ -3,97 +3,69 @@
 #include "core/check.h"
 #include "kernels/common/l2.cuh"
 #include "kernels/common/launch.cuh"
+#include "kernels/common/mma.cuh"
 
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
 
 #include <atomic>
+#include <cstddef>
 #include <cstdint>
 
-namespace h3::attn::ptx {
+namespace tela::attn::ptx {
 
 __device__ __forceinline__ std::uint32_t to_smem(const void* p) {
-  return static_cast<std::uint32_t>(__cvta_generic_to_shared(p));
+  return tela::kernels::smem_addr(p);
 }
 
-using h3::l2::cp_async16;
+using tela::l2::cp_async16;
+
+template <tela::l2::Evict E>
+__device__ __forceinline__ void cp_async16_evict(std::uint32_t dst, const void* src, std::uint64_t pol) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+  if constexpr (tela::l2::k_hinted<E>) {
+    asm volatile("cp.async.cg.shared.global.L2::cache_hint [%0], [%1], 16, %2;" ::"r"(dst), "l"(src), "l"(pol)
+                 : "memory");
+  } else {
+    asm volatile("cp.async.cg.shared.global [%0], [%1], 16;" ::"r"(dst), "l"(src) : "memory");
+  }
+#else
+  (void)pol;
+  cp_async16(dst, src);
+#endif
+}
 
 __device__ __forceinline__ void cp_async16_z(std::uint32_t dst, const void* src, int src_bytes) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
-  asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;" ::"r"(dst), "l"(src), "r"(src_bytes));
-#else
-  const uint4 v = src_bytes > 0 ? *static_cast<const uint4*>(src) : make_uint4(0u, 0u, 0u, 0u);
-  asm volatile("st.shared.v4.u32 [%0], {%1,%2,%3,%4};" ::"r"(dst), "r"(v.x), "r"(v.y), "r"(v.z), "r"(v.w) : "memory");
-#endif
+  tela::kernels::cp_async16(dst, src, src_bytes);
 }
 
-__device__ __forceinline__ void cp_commit() {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
-  asm volatile("cp.async.commit_group;");
-#endif
-}
+__device__ __forceinline__ void cp_commit() { tela::kernels::cp_async_commit(); }
 
 template <int N>
 __device__ __forceinline__ void cp_wait() {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
-  asm volatile("cp.async.wait_group %0;" ::"n"(N));
-#endif
+  tela::kernels::cp_async_wait<N>();
+}
+
+__device__ __forceinline__ void ldsm2(std::uint32_t (&r)[2], std::uint32_t addr) {
+  tela::kernels::ldmatrix_x2(r, addr);
 }
 
 __device__ __forceinline__ void ldsm4(std::uint32_t (&r)[4], std::uint32_t addr) {
-  asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];"
-               : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3])
-               : "r"(addr));
+  tela::kernels::ldmatrix_x4(r, addr);
 }
 
 __device__ __forceinline__ void ldsm4_t(std::uint32_t (&r)[4], std::uint32_t addr) {
-  asm volatile("ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16 {%0,%1,%2,%3}, [%4];"
-               : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3])
-               : "r"(addr));
+  tela::kernels::ldmatrix_x4_trans(r, addr);
 }
 
 __device__ __forceinline__ void mma_s8(int (&d)[4], const std::uint32_t (&a)[4], std::uint32_t b0, std::uint32_t b1) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
-  asm("mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
-      : "+r"(d[0]), "+r"(d[1]), "+r"(d[2]), "+r"(d[3])
-      : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
-#else
-  asm("mma.sync.aligned.m8n8k16.row.col.s32.s8.s8.s32 {%0,%1}, {%2}, {%3}, {%0,%1};"
-      : "+r"(d[0]), "+r"(d[1])
-      : "r"(a[0]), "r"(b0));
-  asm("mma.sync.aligned.m8n8k16.row.col.s32.s8.s8.s32 {%0,%1}, {%2}, {%3}, {%0,%1};"
-      : "+r"(d[0]), "+r"(d[1])
-      : "r"(a[2]), "r"(b1));
-  asm("mma.sync.aligned.m8n8k16.row.col.s32.s8.s8.s32 {%0,%1}, {%2}, {%3}, {%0,%1};"
-      : "+r"(d[2]), "+r"(d[3])
-      : "r"(a[1]), "r"(b0));
-  asm("mma.sync.aligned.m8n8k16.row.col.s32.s8.s8.s32 {%0,%1}, {%2}, {%3}, {%0,%1};"
-      : "+r"(d[2]), "+r"(d[3])
-      : "r"(a[3]), "r"(b1));
-#endif
+  tela::kernels::mma_m16n8k32_s8(d, a, b0, b1);
 }
 
 __device__ __forceinline__ void mma_s8_sat(std::int32_t (&d)[4], const std::uint32_t (&a)[4], std::uint32_t b0,
                                            std::uint32_t b1) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
-  asm("mma.sync.aligned.m16n8k32.row.col.satfinite.s32.s8.s8.s32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
-      : "+r"(d[0]), "+r"(d[1]), "+r"(d[2]), "+r"(d[3])
-      : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
-#else
-  asm("mma.sync.aligned.m8n8k16.row.col.satfinite.s32.s8.s8.s32 {%0,%1}, {%2}, {%3}, {%0,%1};"
-      : "+r"(d[0]), "+r"(d[1])
-      : "r"(a[0]), "r"(b0));
-  asm("mma.sync.aligned.m8n8k16.row.col.satfinite.s32.s8.s8.s32 {%0,%1}, {%2}, {%3}, {%0,%1};"
-      : "+r"(d[0]), "+r"(d[1])
-      : "r"(a[2]), "r"(b1));
-  asm("mma.sync.aligned.m8n8k16.row.col.satfinite.s32.s8.s8.s32 {%0,%1}, {%2}, {%3}, {%0,%1};"
-      : "+r"(d[2]), "+r"(d[3])
-      : "r"(a[1]), "r"(b0));
-  asm("mma.sync.aligned.m8n8k16.row.col.satfinite.s32.s8.s8.s32 {%0,%1}, {%2}, {%3}, {%0,%1};"
-      : "+r"(d[2]), "+r"(d[3])
-      : "r"(a[3]), "r"(b1));
-#endif
+  tela::kernels::mma_m16n8k32_s8_sat(d, a, b0, b1);
 }
 
 __device__ __forceinline__ void mma_u8s8(int (&d)[4], const std::uint32_t (&a)[4], std::uint32_t b0, std::uint32_t b1) {
@@ -140,66 +112,27 @@ __device__ __forceinline__ void mma_u8s8_sat(std::int32_t (&d)[4], const std::ui
 }
 
 __device__ __forceinline__ void mma_f16(float (&d)[4], const std::uint32_t (&a)[4], std::uint32_t b0, std::uint32_t b1) {
+  tela::kernels::mma_m16n8k16_f16(d, a, b0, b1);
+}
+
+__device__ __forceinline__ void mma_f16_f16(std::uint32_t (&d)[2], const std::uint32_t (&a)[4], std::uint32_t b0,
+                                            std::uint32_t b1) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
-  asm("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
-      : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
+  asm("mma.sync.aligned.m16n8k16.row.col.f16.f16.f16.f16 {%0,%1}, {%2,%3,%4,%5}, {%6,%7}, {%0,%1};"
+      : "+r"(d[0]), "+r"(d[1])
       : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
 #else
-  asm("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5}, {%6}, {%0,%1,%2,%3};"
-      : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
+  asm("mma.sync.aligned.m16n8k8.row.col.f16.f16.f16.f16 {%0,%1}, {%2,%3}, {%4}, {%0,%1};"
+      : "+r"(d[0]), "+r"(d[1])
       : "r"(a[0]), "r"(a[1]), "r"(b0));
-  asm("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5}, {%6}, {%0,%1,%2,%3};"
-      : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
+  asm("mma.sync.aligned.m16n8k8.row.col.f16.f16.f16.f16 {%0,%1}, {%2,%3}, {%4}, {%0,%1};"
+      : "+r"(d[0]), "+r"(d[1])
       : "r"(a[2]), "r"(a[3]), "r"(b1));
 #endif
 }
 
-__device__ __forceinline__ std::uint32_t pack_f16x2_scaled(float2 f, float s) {
-  const __half2 h = __floats2half2_rn(f.x * s, f.y * s);
-  return *reinterpret_cast<const std::uint32_t*>(&h);
-}
-
 __device__ __forceinline__ void mma_bf16(float (&d)[4], const std::uint32_t (&a)[4], std::uint32_t b0, std::uint32_t b1) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
-  asm("mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
-      : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
-      : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
-#else
-  const float2 fa0 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&a[0]));
-  const float2 fa1 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&a[1]));
-  const float2 fa2 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&a[2]));
-  const float2 fa3 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&a[3]));
-  const float2 fb0 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&b0));
-  const float2 fb1 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&b1));
-  float amax_a = fmaxf(fmaxf(fmaxf(fabsf(fa0.x), fabsf(fa0.y)), fmaxf(fabsf(fa1.x), fabsf(fa1.y))),
-                       fmaxf(fmaxf(fabsf(fa2.x), fabsf(fa2.y)), fmaxf(fabsf(fa3.x), fabsf(fa3.y))));
-  float amax_b = fmaxf(fmaxf(fabsf(fb0.x), fabsf(fb0.y)), fmaxf(fabsf(fb1.x), fabsf(fb1.y)));
-  if (__any_sync(0xffffffffu, amax_a > 16384.f || amax_b > 16384.f)) {
-#pragma unroll
-    for (int mask = 16; mask > 0; mask >>= 1) {
-      amax_a = fmaxf(amax_a, __shfl_xor_sync(0xffffffffu, amax_a, mask));
-      amax_b = fmaxf(amax_b, __shfl_xor_sync(0xffffffffu, amax_b, mask));
-    }
-    const bool sca = amax_a > 16384.f;
-    const bool scb = amax_b > 16384.f;
-    const float sa = sca ? (16384.f / amax_a) : 1.f;
-    const float sb = scb ? (16384.f / amax_b) : 1.f;
-    const float inv_a = sca ? (amax_a * (1.f / 16384.f)) : 1.f;
-    const float inv_b = scb ? (amax_b * (1.f / 16384.f)) : 1.f;
-    const std::uint32_t af[4] = {pack_f16x2_scaled(fa0, sa), pack_f16x2_scaled(fa1, sa),
-                                 pack_f16x2_scaled(fa2, sa), pack_f16x2_scaled(fa3, sa)};
-    float t[4] = {0.f, 0.f, 0.f, 0.f};
-    mma_f16(t, af, pack_f16x2_scaled(fb0, sb), pack_f16x2_scaled(fb1, sb));
-    d[0] = fmaf(t[0] * inv_a, inv_b, d[0]);
-    d[1] = fmaf(t[1] * inv_a, inv_b, d[1]);
-    d[2] = fmaf(t[2] * inv_a, inv_b, d[2]);
-    d[3] = fmaf(t[3] * inv_a, inv_b, d[3]);
-    return;
-  }
-  const std::uint32_t af[4] = {pack_f16x2_scaled(fa0, 1.f), pack_f16x2_scaled(fa1, 1.f),
-                               pack_f16x2_scaled(fa2, 1.f), pack_f16x2_scaled(fa3, 1.f)};
-  mma_f16(d, af, pack_f16x2_scaled(fb0, 1.f), pack_f16x2_scaled(fb1, 1.f));
-#endif
+  tela::kernels::mma_m16n8k16_bf16(d, a, b0, b1);
 }
 
 __device__ __forceinline__ void mma_e4m3_f16(std::uint32_t (&d)[2], const std::uint32_t (&a)[4], std::uint32_t b0,
@@ -293,9 +226,33 @@ __device__ __forceinline__ void flush_f16(std::uint32_t (&o16)[N][2], float (&o)
   }
 }
 
+template <int OutTiles>
+__device__ __forceinline__ void rescale_o16(bool up0, bool up1, float top0, float top1, float (&m)[2], float (&l)[2],
+                                            std::uint32_t (&o16)[OutTiles][2]) {
+  // m16n8k32 quads share a query row across 4 lanes; OR-reduce partial-l overflow to keep m/l/o16 locked.
+  unsigned over = (l[0] > 4096.f ? 1u : 0u) | (l[1] > 4096.f ? 2u : 0u);
+  over |= __shfl_xor_sync(0xffffffffu, over, 1);
+  over |= __shfl_xor_sync(0xffffffffu, over, 2);
+  const bool over0 = (over & 1u) != 0u, over1 = (over & 2u) != 0u;
+  if (__any_sync(0xffffffffu, up0 || up1 || over0 || over1)) {
+    const float a0 = up0 ? ex2(m[0] - top0) : (over0 ? 0.25f : 1.f);
+    const float a1 = up1 ? ex2(m[1] - top1) : (over1 ? 0.25f : 1.f);
+    m[0] = up0 ? top0 : (over0 ? m[0] + 2.0f : m[0]);
+    m[1] = up1 ? top1 : (over1 ? m[1] + 2.0f : m[1]);
+    l[0] *= a0;
+    l[1] *= a1;
+    const __half2 h0 = __float2half2_rn(a0), h1 = __float2half2_rn(a1);
+#pragma unroll
+    for (int nt = 0; nt < OutTiles; ++nt) {
+      *reinterpret_cast<__half2*>(&o16[nt][0]) = __hmul2(*reinterpret_cast<__half2*>(&o16[nt][0]), h0);
+      *reinterpret_cast<__half2*>(&o16[nt][1]) = __hmul2(*reinterpret_cast<__half2*>(&o16[nt][1]), h1);
+    }
+  }
+}
+
 template <bool ClampDen, bool AddMean, class ScaleFn>
 __device__ __forceinline__ void store_dense_output(const float (&o)[16][4], float (&l)[2], int row0, int gid, int t4,
-                                                   int h, int rows, int queries, int heads, const std::int32_t* order,
+                                                   int h, int rows, int queries, int out_heads, const std::int32_t* order,
                                                    __nv_bfloat16* out, ScaleFn v_scale2, const float* v_mean = nullptr) {
 #pragma unroll
   for (int r = 0; r < 2; ++r) {
@@ -304,10 +261,10 @@ __device__ __forceinline__ void store_dense_output(const float (&o)[16][4], floa
   }
 #pragma unroll
   for (int rr = 0; rr < 2; ++rr) {
-    const int r = row0 + gid + 8 * rr, e = r < rows ? order[std::size_t(h) * rows + r] : -1;
+    const int r = row0 + gid + 8 * rr, e = r < rows ? (order ? order[std::size_t(h) * rows + r] : r) : -1;
     if (e < 0 || e >= queries) continue;
     const float inv = ClampDen ? (1.f / fmaxf(l[rr], 1e-30f)) : (1.f / l[rr]);
-    __nv_bfloat16* dst = out + std::size_t(e) * (heads * 128) + h * 128 + 2 * t4;
+    __nv_bfloat16* dst = out + std::size_t(e) * (out_heads * 128) + h * 128 + 2 * t4;
 #pragma unroll
     for (int nt = 0; nt < 16; ++nt) {
       const int d = nt * 8 + 2 * t4;
@@ -335,14 +292,18 @@ __device__ __forceinline__ void accumulate_pv_fp8(const float (&p)[8][4], std::u
     a[kk][2] = pack_e4m3(p[n + 2][0], p[n + 2][1], p[n + 3][0], p[n + 3][1]);
     a[kk][3] = pack_e4m3(p[n + 2][2], p[n + 2][3], p[n + 3][2], p[n + 3][3]);
   }
-  std::uint32_t b[2][4];
-  ldsm4(b[0], v + swizzle64(lane & 7, lane >> 3));
+  const std::uint32_t v0 = v + swizzle64(lane & 7, lane >> 3);
+  std::uint32_t b0[4], b1[4];
+  ldsm4(b0, v0);
 #pragma unroll
-  for (int nt = 0; nt < 16; ++nt) {
-    const int cur = nt & 1;
-    if (nt + 1 < 16) ldsm4(b[cur ^ 1], v + swizzle64((nt + 1) * 8 + (lane & 7), lane >> 3));
-    mma_e4m3_f16(o16[nt], a[0], b[cur][0], b[cur][1]);
-    mma_e4m3_f16(o16[nt], a[1], b[cur][2], b[cur][3]);
+  for (int np = 0; np < 8; ++np) {
+    const int nt0 = 2 * np, nt1 = nt0 + 1;
+    ldsm4(b1, v0 + std::uint32_t(nt1 * 8 * 64));
+    mma_e4m3_f16(o16[nt0], a[0], b0[0], b0[1]);
+    mma_e4m3_f16(o16[nt1], a[0], b1[0], b1[1]);
+    mma_e4m3_f16(o16[nt0], a[1], b0[2], b0[3]);
+    if (np + 1 < 8) ldsm4(b0, v0 + std::uint32_t((nt0 + 2) * 8 * 64));
+    mma_e4m3_f16(o16[nt1], a[1], b1[2], b1[3]);
   }
 }
 
@@ -400,28 +361,42 @@ __device__ __forceinline__ void pack_p_chunk(const float (&s)[8][4], int kk, flo
   pa[3] = Pack2(p12, p13);
 }
 
-inline int device_cc() {
-  static std::atomic<int> cache[64]{};
-  int dev = 0;
-  CUDA_CHECK(cudaGetDevice(&dev));
-  if (dev >= 0 && dev < 64) {
-    if (int cached = cache[dev].load(std::memory_order_acquire)) return cached;
+inline constexpr float k_i2f_bias = 12582912.f;
+
+__device__ __forceinline__ float s32_to_f32_biased(int x) {
+  return __int_as_float(int(unsigned(x) + 0x4B400000u));
+}
+
+using tela::kernels::configure_smem;
+using tela::kernels::device_cc;
+using tela::kernels::device_has_fp4;
+using tela::kernels::device_has_fp8;
+using tela::kernels::device_sm_count;
+using tela::kernels::device_smem_per_block_optin;
+
+inline int wave_split(int base_ctas, int k_tiles, int sms, int ctas_per_sm, int max_splits, int min_tiles_per_split) {
+  if (base_ctas <= 0 || sms <= 0 || ctas_per_sm <= 0 || max_splits <= 1) return 1;
+  const int cap = sms * ctas_per_sm;
+  const int max_by_k = k_tiles / (min_tiles_per_split > 0 ? min_tiles_per_split : 1);
+  const int limit = max_splits < max_by_k ? max_splits : max_by_k;
+  if (limit <= 1) return 1;
+  auto score = [&](int sp) {
+    const int ctas = base_ctas * sp;
+    const int waves = (ctas + cap - 1) / cap;
+    const float eff = float(ctas) / float(waves * cap);
+    return eff - 0.015f * float(sp - 1);
+  };
+  int best = 1;
+  float best_score = score(1);
+  if (best_score >= 0.92f) return 1;
+  for (int sp = 2; sp <= limit; ++sp) {
+    const float sc = score(sp);
+    if (sc > best_score + 0.04f) {
+      best_score = sc;
+      best = sp;
+    }
   }
-  int major = 0, minor = 0;
-  CUDA_CHECK(cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev));
-  CUDA_CHECK(cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, dev));
-  const int cc = major * 10 + minor;
-  if (dev >= 0 && dev < 64) cache[dev].store(cc, std::memory_order_release);
-  return cc;
+  return best;
 }
-
-inline bool device_has_fp8() { return device_cc() >= 89; }
-
-inline bool device_has_fp4() {
-  const int cc = device_cc();
-  return cc == 120 || cc == 121;
-}
-
-using h3::kernels::configure_smem;
 
 }

@@ -9,13 +9,14 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <cstring>
 #include <string>
 #include <vector>
 
 namespace {
 
-using namespace h3;
-using namespace h3::linear;
+using namespace tela;
+using namespace tela::linear;
 using check::require;
 using test_gpu::DeviceBuf;
 using test_gpu::Rng;
@@ -30,13 +31,13 @@ struct CalibHostOut {
 };
 
 CalibHostOut run_calibrator(const std::vector<float>& w_host, const std::vector<__nv_bfloat16>& x_rms_host, int n,
-                            int k, const h3::linear::int4::CalibrateOptions& opts, int layer_idx, cudaStream_t stream) {
+                            int k, const tela::linear::int4::CalibrateOptions& opts, int layer_idx, cudaStream_t stream) {
   const int rank = opts.rank, grp = opts.group_size;
   const DeviceBuf<float> d_w(w_host);
   const DeviceBuf<__nv_bfloat16> d_x(x_rms_host);
-  DeviceBuf<std::byte> d_out(h3::linear::int4::weight_bytes(n, k, rank, grp));
-  h3::linear::int4::Calibrator cal(n, k, rank, opts);
-  const auto raw = cal.calibrate_layer(d_w.ptr, d_x.ptr, n, k, layer_idx, h3::linear::int4::place_weight(d_out.ptr, n, k, rank, grp), stream);
+  DeviceBuf<std::byte> d_out(tela::linear::int4::weight_bytes(n, k, rank, grp));
+  tela::linear::int4::Calibrator cal(n, k, rank, opts);
+  const auto raw = cal.calibrate_layer(d_w.ptr, d_x.ptr, n, k, layer_idx, tela::linear::int4::place_weight(d_out.ptr, n, k, rank, grp), stream);
   return {test_gpu::download_vec<std::uint8_t>(raw.q_weight, sz(n, k / 2), stream),
           test_gpu::download_vec<__half>(raw.w_scale_nk, sz(n, k / grp), stream),
           test_gpu::download_vec<__nv_bfloat16>(raw.lora_up, sz(n, rank), stream),
@@ -115,7 +116,7 @@ void test_blowup_regression(cudaStream_t stream) {
   for (int c = 0; c < k_k; ++c)
     x_rms[sz(c)] = __float2bfloat16_rn(c < 24 ? 54.75f : (c < 64 ? 1.5f : (c < 192 ? 0.08f : 0.003876f)));
 
-  h3::linear::int4::CalibrateOptions base_opts{}, def_opts{};
+  tela::linear::int4::CalibrateOptions base_opts{}, def_opts{};
   base_opts.gamma = 0.f;
   base_opts.iters = 0;
   base_opts.clip_w = 0.90f;
@@ -143,7 +144,7 @@ void test_rank_deficient_quasar(cudaStream_t stream) {
   std::vector<__nv_bfloat16> x_rms(sz(k_k));
   for (int c = 0; c < k_k; ++c) x_rms[sz(c)] = __float2bfloat16_rn(c < k_k - 64 ? 1.0f : 0.0f);
 
-  const auto out = run_calibrator(w, x_rms, k_n, k_k, h3::linear::int4::CalibrateOptions{}, 1, stream);
+  const auto out = run_calibrator(w, x_rms, k_n, k_k, tela::linear::int4::CalibrateOptions{}, 1, stream);
   check_finite_and_bounded(out, 50.f);
   std::printf("  rank_deficient_quasar: ok (best_err=%.6g)\n", out.best_err);
 }
@@ -160,7 +161,7 @@ void test_monotonic_and_l2_ablation(cudaStream_t stream) {
   for (int c = 0; c < k_k; ++c)
     x_rms[sz(c)] = __float2bfloat16_rn((c % 256 < 16) ? 20.0f : ((c % 256 < 64) ? 2.5f : 0.2f));
 
-  h3::linear::int4::CalibrateOptions l1_opts{}, l1_clip_opts{}, full_opts{}, no_iter_opts{};
+  tela::linear::int4::CalibrateOptions l1_opts{}, l1_clip_opts{}, full_opts{}, no_iter_opts{};
   l1_opts.clip_w = 0.90f;
   l1_opts.diag_gptq = false;
   l1_clip_opts.clip_w = 0.0f;
@@ -195,16 +196,16 @@ void test_h3_width_and_guards(cudaStream_t stream) {
   std::vector<__nv_bfloat16> x_rms(sz(k_k));
   for (int c = 0; c < k_k; ++c) x_rms[sz(c)] = __float2bfloat16_rn((c % 256 < 8) ? 18.0f : 0.4f);
 
-  const h3::linear::int4::CalibrateOptions def_opts{};
+  const tela::linear::int4::CalibrateOptions def_opts{};
   const auto out = run_calibrator(w, x_rms, k_n, k_k, def_opts, 3, stream);
   check_finite_and_bounded(out, 50.f);
   require(out.iter_errs.size() == 3 && out.iter_errs[2] <= out.iter_errs[0] * 1.001, "H3-width K=5376 calibration must converge cleanly");
 
   const DeviceBuf<float> d_w(std::vector<float>(sz(256, 512), 0.01f));
   const DeviceBuf<__nv_bfloat16> d_x(std::vector<__nv_bfloat16>(512u, __float2bfloat16_rn(1.0f)));
-  DeviceBuf<std::byte> d_out(h3::linear::int4::weight_bytes(256, 512, 32, 256));
-  h3::linear::int4::Calibrator cal(256, 512, 32, def_opts);
-  const Weight ok_w = h3::linear::int4::place_weight(d_out.ptr, 256, 512, 32, 256);
+  DeviceBuf<std::byte> d_out(tela::linear::int4::weight_bytes(256, 512, 32, 256));
+  tela::linear::int4::Calibrator cal(256, 512, 32, def_opts);
+  const Weight ok_w = tela::linear::int4::place_weight(d_out.ptr, 256, 512, 32, 256);
   Weight bad_rank = ok_w;
   bad_rank.rank = 64;
   require(!check::error_of([&] { cal.calibrate_layer(d_w.ptr, d_x.ptr, 256, 512, 0, bad_rank, stream); }).empty(),
@@ -218,15 +219,50 @@ void test_h3_width_and_guards(cudaStream_t stream) {
   std::printf("  h3_width_5376_and_guards: ok\n");
 }
 
+void test_group_sizes_64_128(cudaStream_t stream, bool fast = false) {
+  const int k_n = fast ? 64 : 256, k_k = fast ? 256 : 512;
+  Rng rng(505);
+  const auto w = test_gpu::rand_f32_g4(rng, sz(k_n, k_k), 0.03);
+  std::vector<__nv_bfloat16> x_rms(sz(k_k));
+  for (int c = 0; c < k_k; ++c) x_rms[sz(c)] = __float2bfloat16_rn((c % 64 < 8) ? 14.0f : 0.35f);
+
+  const std::vector<int> grps = fast ? std::vector<int>{256} : std::vector<int>{64, 128};
+  for (int grp : grps) {
+    tela::linear::int4::CalibrateOptions rtn_opts{}, full_opts{};
+    rtn_opts.group_size = grp;
+    rtn_opts.gamma = 0.f;
+    rtn_opts.iters = 0;
+    rtn_opts.clip_w = 0.90f;
+    rtn_opts.diag_gptq = false;
+    full_opts.group_size = grp;
+    if (fast) full_opts.iters = 1;
+    const auto out_rtn = run_calibrator(w, x_rms, k_n, k_k, rtn_opts, 4, stream);
+    const auto out_full = run_calibrator(w, x_rms, k_n, k_k, full_opts, 4, stream);
+    check_finite_and_bounded(out_full, 50.f);
+    const double err_rtn = diag_hessian_rel_err(w, x_rms, out_rtn, k_n, k_k, full_opts.rank, grp, 0.01);
+    const double err_full = diag_hessian_rel_err(w, x_rms, out_full, k_n, k_k, full_opts.rank, grp, 0.01);
+    std::printf("  group_size=%-3d: rtn=%.5f full=%.5f\n", grp, err_rtn, err_full);
+    require(err_full < err_rtn, "calibrated g=" + std::to_string(grp) + " must strictly beat RTN");
+  }
 }
 
-int main() {
-  return test_gpu::run("kernels_linear_calibrate_int4", [] {
+}
+
+int main(int argc, char** argv) {
+  return test_gpu::run("kernels_linear_calibrate_int4", [&] {
     if (!gpu::supported(Format::int4, gpu::read(0))) throw check::Skip{"unsupported GPU"};
+    bool fast = false;
+    for (int i = 1; i < argc; ++i)
+      if (std::strcmp(argv[i], "--fast") == 0) fast = true;
     const auto stream = gpu::Stream::create(false);
+    if (fast) {
+      test_group_sizes_64_128(stream, true);
+      return;
+    }
     test_blowup_regression(stream);
     test_rank_deficient_quasar(stream);
     test_monotonic_and_l2_ablation(stream);
+    test_group_sizes_64_128(stream);
     test_h3_width_and_guards(stream);
   });
 }

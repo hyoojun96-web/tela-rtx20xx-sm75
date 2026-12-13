@@ -1,15 +1,19 @@
 #include "models/h3/video_vae_config.h"
 #include "models/h3/kernels/video_vae_kernels.h"
 #include "models/h3/video_vae.h"
+#include "models/common/vram.h"
 
 #include "core/arena.h"
 #include "core/bump.h"
 #include "core/check.h"
 #include "core/cuda_raii.h"
+#include "core/duty.h"
 #include "core/math.h"
+#include "core/os.h"
 #include "core/pinned_uploader.h"
 #include "core/ring.h"
 #include "core/safetensors.h"
+#include "core/spill_file.h"
 #include "kernels/flash/flash.h"
 #include "kernels/linear/blas.h"
 #include "kernels/linear/linear.h"
@@ -33,7 +37,7 @@
 #include <utility>
 #include <vector>
 
-namespace h3::vae {
+namespace tela::vae {
 namespace {
 
 constexpr int k_tile_overlap = 32;
@@ -55,10 +59,6 @@ const TensorView& expect_scale_float(const Safetensors& st, std::string_view nam
   return st.at(name).shape.size() == 2 ? expect_float(st, name, {rows, 1}) : expect_float(st, name, {rows});
 }
 
-struct Layer {
-  nn::Linear qkv{}, out{}, w1{}, w2{};
-};
-
 nn::Linear carve_linear(Bump& b, int rows, int cols, bool is_int4, int group) {
   linear::Weight w{};
   w.rows = rows;
@@ -77,32 +77,25 @@ nn::Linear carve_linear(Bump& b, int rows, int cols, bool is_int4, int group) {
           .path = linear::Path::base, .branch = {}, .chunk_rows = 0};
 }
 
-Layer carve_layer(Bump& b, bool is_int4) {
-  return {.qkv = carve_linear(b, k_dec_qkv_dim, k_dec_dim, is_int4, k_w4_group),
-          .out = carve_linear(b, k_dec_dim, k_dec_dim, is_int4, k_w4_out_group),
-          .w1 = carve_linear(b, k_dec_ff_w1_dim, k_dec_dim, is_int4, k_w4_group),
-          .w2 = carve_linear(b, k_dec_dim, k_dec_ff_dim, is_int4, k_w4_group)};
+struct Layer {
+  nn::Linear qkv{}, out{}, w1{}, w2{};
+
+  static Layer carve(Bump& b, bool is_int4) {
+    return {.qkv = carve_linear(b, k_dec_qkv_dim, k_dec_dim, is_int4, k_w4_group),
+            .out = carve_linear(b, k_dec_dim, k_dec_dim, is_int4, k_w4_out_group),
+            .w1 = carve_linear(b, k_dec_ff_w1_dim, k_dec_dim, is_int4, k_w4_group),
+            .w2 = carve_linear(b, k_dec_dim, k_dec_ff_dim, is_int4, k_w4_group)};
+  }
+};
+
+StaticWeights carve_video_static(Bump& b) {
+  StaticWeights sw{};
+  carve_vit_static(b, sw, {k_dec_layers, k_dec_dim, k_dec_reg_tokens, k_dec_proj_out_dim});
+  return sw;
 }
 
-StaticWeights carve_static(Bump& b) {
-  const std::size_t vec36 = std::size_t(k_dec_layers) * k_dec_dim;
-  return {.post_q_w = b.alloc<float>(std::size_t(k_latent_channels) * k_latent_channels),
-          .post_q_b = b.alloc<float>(k_latent_channels),
-          .x_emb_w = b.alloc<float>(std::size_t(k_dec_dim) * k_latent_channels),
-          .x_emb_b = b.alloc<float>(k_dec_dim),
-          .reg_tokens = b.alloc<float>(std::size_t(k_dec_reg_tokens) * k_dec_dim),
-          .norm_out_w = b.alloc<float>(k_dec_dim),
-          .norm_out_b = b.alloc<float>(k_dec_dim),
-          .proj_out_b = b.alloc<float>(k_dec_proj_out_dim),
-          .proj_out_w = b.alloc<__half>(std::size_t(k_dec_proj_out_dim) * k_dec_dim),
-          .norm1 = b.alloc<float>(vec36),
-          .norm2 = b.alloc<float>(vec36),
-          .scale1 = b.alloc<float>(vec36),
-          .scale2 = b.alloc<float>(vec36)};
-}
-
-std::size_t static_weights_bytes() { Bump b = Bump::measure(); carve_static(b); return b.bytes(); }
-std::size_t layer_slot_bytes(bool is_int4) { Bump b = Bump::measure(); carve_layer(b, is_int4); return b.bytes(); }
+std::size_t static_weights_bytes() { Bump b = Bump::measure(); carve_video_static(b); return b.bytes(); }
+std::size_t layer_slot_bytes(bool is_int4) { Bump b = Bump::measure(); Layer::carve(b, is_int4); return b.bytes(); }
 
 std::size_t coded_bytes(bool is_int4, int rows, int cols, int group = k_w4_group) {
   return is_int4 ? linear::int4::coded_bytes(linear::Input::plain, rows, cols, 0, group)
@@ -191,7 +184,7 @@ ChunkFrames chunk_frames(int ch, int z_t) {
 }
 
 struct DecodePlan {
-  bool single_tile = false, still = false;
+  bool single_tile = false, still = false, blend_per_batch = false;
   int t = 0, h_lat = 0, w_lat = 0, H = 0, W = 0;
   Tiles ty, tx;
   int ny = 1, nx = 1, total_tiles = 1, th = 0, tw = 0, th_lat = 0, tw_lat = 0;
@@ -200,10 +193,12 @@ struct DecodePlan {
 };
 
 DecodePlan make_decode_plan(int t, int h_lat, int w_lat, bool single_tile = false,
-                            int tile_batch_max = k_max_tile_batch, int ff_slice_max = k_ff_tile_slice) {
+                            int tile_batch_max = k_max_tile_batch, int ff_slice_max = k_ff_tile_slice,
+                            bool blend_per_batch = false) {
   if (t <= 0 || h_lat <= 0 || w_lat <= 0) throw std::invalid_argument("vae decoder: invalid latent shape");
   DecodePlan p;
   p.single_tile = single_tile;
+  p.blend_per_batch = !single_tile && blend_per_batch;
   p.t = t;
   p.h_lat = h_lat;
   p.w_lat = w_lat;
@@ -281,8 +276,9 @@ PersistentDecode carve_persistent(nn::Ctx& c, const DecodePlan& p, std::size_t s
     s.dev_mean = c.alloc<float>(k_latent_channels, 1).data;
     s.dev_std = c.alloc<float>(k_latent_channels, 1).data;
     s.dev_latent = c.alloc<float>(k_latent_channels * p.T_chunk, p.h_lat * p.w_lat).data;
+    const int px_tiles = p.blend_per_batch ? p.B_max : p.total_tiles;
     s.dev_tiles_px = static_cast<__half*>(
-        c.alloc_ws(std::size_t(p.total_tiles) * p.kept_max * k_rgb_channels * p.th * p.tw * sizeof(__half)).data);
+        c.alloc_ws(std::size_t(px_tiles) * p.kept_max * k_rgb_channels * p.th * p.tw * sizeof(__half)).data);
   }
   s.dev_z = c.alloc<float>(p.B_max * k_latent_channels * p.T_chunk, p.th_lat * p.tw_lat).data;
   return s;
@@ -464,7 +460,7 @@ AcquiredLayer acquire_layer(Ring* ring, const gpu::Event* layer_ready, std::byte
   Ring::Guard lease = ring ? ring->lease(piece) : Ring::Guard{};
   std::byte* ptr = dev_layers ? (dev_layers + std::size_t(l) * slot_bytes) : const_cast<std::byte*>(lease.ptr);
   Bump lb = Bump::over(ptr, slot_bytes);
-  return {std::move(lease), carve_layer(lb, is_int4)};
+  return {std::move(lease), Layer::carve(lb, is_int4)};
 }
 
 void run_vit_batch(nn::Ctx& c, Ring* ring, const gpu::Event* layer_ready, DecodePrecision precision, int pass_idx,
@@ -479,7 +475,7 @@ void run_vit_batch(nn::Ctx& c, Ring* ring, const gpu::Event* layer_ready, Decode
   if (!c.is_measuring()) {
     launch_build_rope(is_bf16_attn ? B : 1, T, H_lat, W_lat, pers.buf_rope, pers.buf_segs, c.stream);
     Bump sb = Bump::over(pers.dev_static, static_bytes);
-    sw = carve_static(sb);
+    sw = carve_video_static(sb);
   }
 
   auto batch_scope = c.scope();
@@ -494,7 +490,7 @@ void run_vit_batch(nn::Ctx& c, Ring* ring, const gpu::Event* layer_ready, Decode
 
     if (c.is_measuring()) {
       Bump lb = Bump::measure();
-      const Layer lw = carve_layer(lb, is_int4);
+      const Layer lw = Layer::carve(lb, is_int4);
       if (is_int4)
         run_layer<true>(c, 0, sw, lw, pers, x, nullptr, nullptr, B, ff_slice, rows_per_tile, total_rows, attn_batch,
                         false);
@@ -511,17 +507,21 @@ void run_vit_batch(nn::Ctx& c, Ring* ring, const gpu::Event* layer_ready, Decode
         tap_row_h.resize(std::size_t(rows_per_tile) * k_dec_dim);
       }
 
+      gpu::PaceWindow pace_window;
       for (int l = 0; l < k_dec_layers; ++l) {
-        auto acq = acquire_layer(ring, layer_ready, pers.dev_layers, slot_bytes, is_int4, l,
-                                 pass_idx * k_dec_layers + l, pass_idx == 0, c.stream);
-        const Layer& lw = acq.weights;
+        {
+          auto acq = acquire_layer(ring, layer_ready, pers.dev_layers, slot_bytes, is_int4, l,
+                                   pass_idx * k_dec_layers + l, pass_idx == 0, c.stream);
+          const Layer& lw = acq.weights;
 
-        if (is_int4)
-          run_layer<true>(c, l, sw, lw, pers, x, buf_cur, buf_alt, B, ff_slice, rows_per_tile, total_rows, attn_batch,
-                          false);
-        else
-          run_layer<false>(c, l, sw, lw, pers, x, buf_cur, buf_alt, B, ff_slice, rows_per_tile, total_rows, attn_batch,
-                           is_bf16_attn);
+          if (is_int4)
+            run_layer<true>(c, l, sw, lw, pers, x, buf_cur, buf_alt, B, ff_slice, rows_per_tile, total_rows, attn_batch,
+                            false);
+          else
+            run_layer<false>(c, l, sw, lw, pers, x, buf_cur, buf_alt, B, ff_slice, rows_per_tile, total_rows, attn_batch,
+                             is_bf16_attn);
+        }
+        gpu::pace(c.stream);
 
         std::swap(buf_cur, buf_alt);
 
@@ -578,15 +578,24 @@ std::size_t measure_decode(const DecodePlan& p, std::size_t static_bytes, std::s
   const PersistentDecode pers =
       carve_persistent(c, p, static_bytes, slot_bytes, resident, precision == DecodePrecision::int8_bf16);
   DecodeTap dummy_tap;
-  run_vit_batch(c, nullptr, nullptr, precision, 0, pers, static_bytes, slot_bytes, p.B_max, p.ff_slice, p.attn_batch,
-                p.T_chunk, p.th_lat, p.tw_lat, !p.single_tile, p.kept_max, nullptr,
-                p.single_tile ? &dummy_tap : nullptr);
-  if (!p.single_tile) {
-    auto blend_scope = c.scope();
-    carve_blend_buffers(c, p);
+  auto measure_emit = [&] {
     auto emit_scope = c.scope();
     c.alloc<std::uint8_t>(k_clip_length * p.H, p.W * k_rgb_channels);
     if (need_f32) c.alloc<float>(k_clip_length * p.H, p.W * k_rgb_channels);
+  };
+  auto run_vit = [&] {
+    run_vit_batch(c, nullptr, nullptr, precision, 0, pers, static_bytes, slot_bytes, p.B_max, p.ff_slice, p.attn_batch,
+                  p.T_chunk, p.th_lat, p.tw_lat, !p.single_tile, p.kept_max, nullptr,
+                  p.single_tile ? &dummy_tap : nullptr);
+  };
+  if (!p.single_tile && p.blend_per_batch) {
+    auto blend_scope = c.scope();
+    carve_blend_buffers(c, p);
+    run_vit();
+    measure_emit();
+  } else {
+    run_vit();
+    if (!p.single_tile) { auto blend_scope = c.scope(); carve_blend_buffers(c, p); measure_emit(); }
   }
   return c.total_bytes();
 }
@@ -597,6 +606,12 @@ struct DecodeChoice {
   std::size_t bytes = 0;
 };
 
+std::size_t usable_decode_budget(std::size_t vram_budget, std::size_t owned_bytes = 0) noexcept {
+  if (vram_budget == 0) return 0;
+  try { return vram::usable_bytes(-1, owned_bytes, vram_budget); } catch (...) {}
+  return vram::budget_from_raw(vram::sat_sub(vram_budget, vram::k_ctx_overhead_bytes));
+}
+
 DecodeChoice select_decode_choice(int t, int h_lat, int w_lat, std::size_t static_bytes, std::size_t slot_bytes,
                                   DecodePrecision precision, std::size_t limit_bytes, bool need_f32) {
   const bool is_int4 = (precision == DecodePrecision::int4);
@@ -604,28 +619,35 @@ DecodeChoice select_decode_choice(int t, int h_lat, int w_lat, std::size_t stati
   const std::size_t full_bytes = measure_decode(full, static_bytes, slot_bytes, true, precision, need_f32);
   if (limit_bytes == 0 || full_bytes <= limit_bytes) return {full, true, full_bytes};
 
-  const std::size_t cap_bytes =
-      (limit_bytes <= (std::size_t(1024) << 20)) ? std::min(limit_bytes, std::size_t(800) << 20) : limit_bytes;
-  auto try_cfg = [&](bool resident, int b_lim, int ff_lim, DecodeChoice& out) -> bool {
-    const DecodePlan p = make_decode_plan(t, h_lat, w_lat, false, b_lim, ff_lim);
+  const std::size_t cap_bytes = limit_bytes;
+  std::vector<DecodeChoice> choices;
+  std::vector<vram::Option> opts;
+  auto add_cfg = [&](bool resident, int b_lim, int ff_lim, bool blend_per_batch) {
+    const DecodePlan p = make_decode_plan(t, h_lat, w_lat, false, b_lim, ff_lim, blend_per_batch);
     const std::size_t bytes = measure_decode(p, static_bytes, slot_bytes, resident, precision, need_f32);
-    if (bytes <= cap_bytes) { out = {p, resident, bytes}; return true; }
-    return false;
+    opts.push_back({.workspace_bytes = bytes, .extra_ms = double(opts.size())});
+    choices.push_back({p, resident, bytes});
   };
-
-  DecodeChoice choice{};
   for (int b_cand : {full.B_max, 8, 4}) {
     if (b_cand > full.B_max) continue;
-    if (try_cfg(true, b_cand, k_ff_tile_slice, choice)) return choice;
+    add_cfg(true, b_cand, k_ff_tile_slice, false);
   }
   for (int b_cand : {full.B_max, 8, 4, 2, 1}) {
     if (b_cand > full.B_max) continue;
     const int ff_lim = (!is_int4 && b_cand > 4) ? 4 : k_ff_tile_slice;
-    if (try_cfg(false, b_cand, ff_lim, choice)) return choice;
-    if (ff_lim > 4 && try_cfg(false, b_cand, 4, choice)) return choice;
+    add_cfg(false, b_cand, ff_lim, false);
+    if (ff_lim > 4) add_cfg(false, b_cand, 4, false);
   }
-  const DecodePlan min_p = make_decode_plan(t, h_lat, w_lat, false, 1, 1);
-  return {min_p, false, measure_decode(min_p, static_bytes, slot_bytes, false, precision, need_f32)};
+  if (full.total_tiles > 1) {
+    for (int b_cand : {2, 1}) {
+      if (b_cand > full.B_max) continue;
+      add_cfg(false, b_cand, 1, true);
+    }
+  } else {
+    add_cfg(false, 1, 1, false);
+  }
+  const vram::Pick picked = vram::pick(cap_bytes, {}, opts, 22.0, 1.0);
+  return choices[picked.index >= 0 ? std::size_t(picked.index) : (choices.size() - 1)];
 }
 
 class D2hStager {
@@ -665,7 +687,7 @@ class D2hStager {
   };
   void flush(int idx) {
     if (!slots_[idx].active) return;
-    slots_[idx].ev.sync();
+    gpu::sync_download(slots_[idx].ev);
     std::memcpy(slots_[idx].dst, slots_[idx].src, slots_[idx].bytes);
     slots_[idx].active = false;
   }
@@ -741,27 +763,26 @@ void blend_tiles_2d(const Tiles& ty, const Tiles& tx, int th, int tw, int H, int
 struct Decoder::Impl {
   DecodePrecision precision = DecodePrecision::int8;
   std::size_t vram_budget_bytes = 0;
-  std::size_t static_bytes = static_weights_bytes(), slot_bytes = 0, layers_base_off_bytes = 0;
+  std::size_t static_bytes = static_weights_bytes(), slot_bytes = 0;
   std::array<float, k_latent_channels> latents_mean{}, latents_std{};
-  std::unique_ptr<Pinned> pinned;
+  std::unique_ptr<Pinned> static_buf;
+  LayerTable layers;
   mutable std::unique_ptr<Pinned> pinned_io;
   mutable PinnedUploader uploader;
 
   explicit Impl(int threads = PinnedUploader::k_default_threads)
       : uploader("vae_dec_uploader", k_upload_slot_bytes, threads) {}
 
-  void ensure_gpu_ready(bool resident) const {
+  void ensure_gpu_ready(bool resident) {
     const std::size_t headroom = os::host_pin_headroom_bytes();
     if (!pinned_io) pinned_io = try_pin(k_pinned_io_bytes, headroom);
-    if (!resident && pinned && !pinned->is_pinned()) {
-      (void)pinned->pin(layers_base_off_bytes, std::size_t(k_dec_layers) * slot_bytes, headroom, "vae_dec_pin");
-    }
+    if (!resident) (void)layers.pin(headroom, "vae_dec_pin");
   }
 
   void upload_decode_inputs(const DecodePlan& p, const PersistentDecode& pers, bool resident, gpu::Stream& copy_stream,
                             gpu::Event& start_ev, std::array<gpu::Event, k_dec_layers>& layer_ready,
                             cudaStream_t stream) const {
-    uploader.upload(pers.dev_static, pinned->data(), static_bytes, stream);
+    uploader.upload(pers.dev_static, static_buf->data(), static_bytes, stream);
     CUDA_CHECK(cudaMemcpyAsync(pers.dev_mean, latents_mean.data(), k_latent_channels * sizeof(float),
                                cudaMemcpyHostToDevice, stream));
     CUDA_CHECK(cudaMemcpyAsync(pers.dev_std, latents_std.data(), k_latent_channels * sizeof(float),
@@ -779,11 +800,9 @@ struct Decoder::Impl {
     start_ev = gpu::Event::create();
     start_ev.record(stream);
     start_ev.wait_on(copy_stream);
-    const std::byte* host_layers = pinned->data() + layers_base_off_bytes;
     for (int l = 0; l < k_dec_layers; ++l) {
       layer_ready[l] = gpu::Event::create();
-      uploader.upload(pers.dev_layers + std::size_t(l) * slot_bytes,
-                      host_layers + std::size_t(l) * slot_bytes, slot_bytes, copy_stream);
+      uploader.upload(pers.dev_layers + std::size_t(l) * slot_bytes, layers.source(l), copy_stream);
       layer_ready[l].record(copy_stream);
     }
   }
@@ -846,34 +865,41 @@ struct Decoder::Impl {
     uploader.upload(pers.dev_latent, st.lat_stage.data(), st.lat_stage.size() * sizeof(float), c.stream);
 
     const std::size_t tile_px_elems = std::size_t(kept_count) * k_rgb_channels * p.th * p.tw;
+    auto blend_scope = c.scope();
+    BlendBuffers bb = p.blend_per_batch ? carve_blend_buffers(c, p) : BlendBuffers{};
+    __half *strip = bb.strip_a.data, *new_strip = bb.strip_b.data;
+    int out_y = 0, out_x = 0;
     for (int tg = 0; tg < p.total_tiles; tg += p.B_max, ++st.pass_idx) {
       const int B = std::min(p.B_max, p.total_tiles - tg);
       launch_denorm_pack_tiles(pers.dev_latent, pers.dev_mean, pers.dev_std, pers.dev_tile_yx + tg * 2, B, t_slice, 0,
                                ct, h_lat, w_lat, p.th_lat, p.tw_lat, pers.dev_z, c.stream);
+      __half* tile_out = pers.dev_tiles_px + (p.blend_per_batch ? 0 : std::size_t(tg) * tile_px_elems);
       run_vit_batch(c, st.ring, st.layer_ready, precision, st.pass_idx, pers, static_bytes, slot_bytes, B, p.ff_slice,
-                    p.attn_batch, ct, p.th_lat, p.tw_lat, true, kept_count,
-                    pers.dev_tiles_px + std::size_t(tg) * tile_px_elems, nullptr);
+                    p.attn_batch, ct, p.th_lat, p.tw_lat, true, kept_count, tile_out, nullptr);
+      if (p.blend_per_batch)
+        blend_tiles_2d(p.ty, p.tx, p.th, p.tw, p.H, p.W, kept_count * k_rgb_channels, bb.canvas.data, bb.left.data,
+                       strip, new_strip, out_y, out_x, tile_out, tg, B, c.stream);
     }
     if (ch == 0) st.ensure_out_u8();
-    auto blend_scope = c.scope();
-    const BlendBuffers bb = carve_blend_buffers(c, p);
-    __half *strip = bb.strip_a.data, *new_strip = bb.strip_b.data;
-    int out_y = 0, out_x = 0;
-    blend_tiles_2d(p.ty, p.tx, p.th, p.tw, p.H, p.W, kept_count * k_rgb_channels, bb.canvas.data, bb.left.data, strip,
-                   new_strip, out_y, out_x, pers.dev_tiles_px, 0, p.total_tiles, c.stream);
+    if (!p.blend_per_batch) {
+      bb = carve_blend_buffers(c, p);
+      strip = bb.strip_a.data;
+      new_strip = bb.strip_b.data;
+      blend_tiles_2d(p.ty, p.tx, p.th, p.tw, p.H, p.W, kept_count * k_rgb_channels, bb.canvas.data, bb.left.data,
+                     strip, new_strip, out_y, out_x, pers.dev_tiles_px, 0, p.total_tiles, c.stream);
+    }
     emit_chunk_temporal(c, st, ch, bb.canvas.data, part0_len, part1_len);
   }
 
   bool populate_host(const std::filesystem::path& checkpoint, DecodePrecision prec,
-                     const std::atomic<bool>* cancel) {
+                     const std::atomic<bool>* cancel, const std::filesystem::path& spill_dir) {
     auto cancelled = [&] { return cancel && cancel->load(std::memory_order_acquire); };
     if (cancelled()) return false;
     precision = prec;
     const bool is_int4 = (precision == DecodePrecision::int4);
     slot_bytes = layer_slot_bytes(is_int4);
-    layers_base_off_bytes = round_up(static_bytes, std::size_t(256));
-    const std::size_t total_bytes = layers_base_off_bytes + std::size_t(k_dec_layers) * slot_bytes;
-    pinned = Pinned::unpinned(total_bytes);
+    static_buf = Pinned::unpinned(static_bytes);
+    layers = LayerTable::open(slot_bytes, k_dec_layers, spill_dir);
 
     const Safetensors st(checkpoint);
     std::vector<HostCopy> batch;
@@ -881,8 +907,8 @@ struct Decoder::Impl {
     queue_or_convert(st, "latents_mean", {k_latent_channels}, latents_mean.data(), batch);
     queue_or_convert(st, "latents_std", {k_latent_channels}, latents_std.data(), batch);
 
-    Bump sb = Bump::over(pinned->data(), static_bytes);
-    const StaticWeights sw = carve_static(sb);
+    Bump sb = Bump::over(static_buf->data(), static_bytes);
+    const StaticWeights sw = carve_video_static(sb);
     queue_or_convert(st, "post_quant_conv.weight", {k_latent_channels, k_latent_channels, 1, 1, 1}, sw.post_q_w, batch);
     queue_or_convert(st, "post_quant_conv.bias", {k_latent_channels}, sw.post_q_b, batch);
     std::vector<float> tmp_emb(std::size_t(k_dec_dim) * k_latent_channels);
@@ -912,8 +938,8 @@ struct Decoder::Impl {
       queue_or_convert(st, p + ".scale1", {k_dec_dim}, sw.scale1 + std::size_t(l) * k_dec_dim, batch);
       queue_or_convert(st, p + ".scale2", {k_dec_dim}, sw.scale2 + std::size_t(l) * k_dec_dim, batch);
 
-      Bump lb = Bump::over(pinned->data() + layers_base_off_bytes + std::size_t(l) * slot_bytes, slot_bytes);
-      const Layer lw = carve_layer(lb, is_int4);
+      Bump lb = Bump::over(layers.stage(l), slot_bytes);
+      const Layer lw = Layer::carve(lb, is_int4);
       auto load_lin = [&](const char* sub, const nn::Linear& lin) {
         const linear::Weight& w = lin.w;
         const std::string key = p + sub;
@@ -932,28 +958,26 @@ struct Decoder::Impl {
       load_lin(".attn.to_out", lw.out);
       load_lin(".ff.w1", lw.w1);
       load_lin(".ff.w2", lw.w2);
-      if (!batch.empty() && ((l + 1) % 4 == 0 || l + 1 == k_dec_layers)) {
+      if (!batch.empty() && (layers.spilled() || (l + 1) % 4 == 0 || l + 1 == k_dec_layers)) {
         uploader.read_host_batch(batch);
         batch.clear();
       }
+      layers.commit(l);
     }
+    st.advise_dontneed();
+    os::trim_working_set(std::size_t(256) << 20);
     return !cancelled();
   }
 };
 
 Decoder::Decoder(std::unique_ptr<Impl> impl) noexcept : impl_(std::move(impl)) {}
 
-Decoder::Decoder(const std::filesystem::path& checkpoint, DecodePrecision precision)
-    : impl_(std::make_unique<Impl>()) {
-  (void)impl_->populate_host(checkpoint, precision, nullptr);
-}
-
-std::unique_ptr<Decoder> Decoder::load_host(const std::filesystem::path& checkpoint, DecodePrecision precision,
-                                            int threads, const std::atomic<bool>* cancel) {
-  if (precision == DecodePrecision::int4)
-    throw std::invalid_argument("vae::Decoder::load_host: int4 conversion requires GPU");
-  auto impl = std::make_unique<Impl>(threads);
-  if (!impl->populate_host(checkpoint, precision, cancel)) return nullptr;
+std::unique_ptr<Decoder> Decoder::load(const std::filesystem::path& checkpoint, DecodePrecision precision, int threads,
+                                       const std::atomic<bool>* cancel, const std::filesystem::path& spill_dir) {
+  if (cancel && precision == DecodePrecision::int4)
+    throw std::invalid_argument("vae::Decoder::load: int4 conversion requires GPU");
+  auto impl = std::make_unique<Impl>(threads > 0 ? threads : PinnedUploader::k_default_threads);
+  if (!impl->populate_host(checkpoint, precision, cancel, spill_dir)) return nullptr;
   return std::unique_ptr<Decoder>(new Decoder(std::move(impl)));
 }
 
@@ -981,12 +1005,12 @@ int Decoder::output_frames(int latent_t) {
 
 std::size_t Decoder::host_bytes(DecodePrecision precision) noexcept {
   const bool is_int4 = (precision == DecodePrecision::int4);
-  return round_up(static_weights_bytes(), std::size_t(256)) + std::size_t(k_dec_layers) * layer_slot_bytes(is_int4);
+  return static_weights_bytes() + LayerTable::ram_bytes(layer_slot_bytes(is_int4), k_dec_layers);
 }
 
 std::size_t Decoder::scratch_bytes(int t, int h, int w, DecodePrecision precision, std::size_t vram_budget) {
   const bool is_int4 = (precision == DecodePrecision::int4);
-  return select_decode_choice(t, h, w, static_weights_bytes(), layer_slot_bytes(is_int4), precision, vram_budget, false)
+  return select_decode_choice(t, h, w, static_weights_bytes(), layer_slot_bytes(is_int4), precision, usable_decode_budget(vram_budget), false)
       .bytes;
 }
 
@@ -998,21 +1022,21 @@ DecodeTap Decoder::decode_tile(const float* post_quant_z, int t, int h, int w, v
                                cudaStream_t stream) const {
   const DecodePlan p = make_decode_plan(t, h, w, true);
   const std::size_t limit_bytes =
-      impl_->vram_budget_bytes > 0 ? std::min(impl_->vram_budget_bytes, scratch_bytes) : scratch_bytes;
+      impl_->vram_budget_bytes > 0 ? std::min(usable_decode_budget(impl_->vram_budget_bytes, scratch_bytes), scratch_bytes) : scratch_bytes;
   const bool resident =
       limit_bytes >= measure_decode(p, impl_->static_bytes, impl_->slot_bytes, true, impl_->precision, false);
   impl_->ensure_gpu_ready(resident);
-  Pinned::UnpinGuard unpin_guard(!resident ? impl_->pinned.get() : nullptr);
+  Pinned::UnpinGuard unpin_guard(!resident ? impl_->layers.ram() : nullptr);
   gpu::StreamSyncGuard stream_guard{stream};
   PinnedUploader::DrainGuard drain_guard(impl_->uploader);
   nn::Ctx c = nn::Ctx::over(scratch, scratch_bytes, stream);
   const PersistentDecode pers = carve_persistent(c, p, impl_->static_bytes, impl_->slot_bytes, resident,
                                                  impl_->precision == DecodePrecision::int8_bf16);
 
-  impl_->uploader.upload(pers.dev_static, impl_->pinned->data(), impl_->static_bytes, stream);
+  impl_->uploader.upload(pers.dev_static, impl_->static_buf->data(), impl_->static_bytes, stream);
   if (resident) {
-    impl_->uploader.upload(pers.dev_layers, impl_->pinned->data() + impl_->layers_base_off_bytes,
-                           std::size_t(k_dec_layers) * impl_->slot_bytes, stream);
+    for (int l = 0; l < k_dec_layers; ++l)
+      impl_->uploader.upload(pers.dev_layers + std::size_t(l) * impl_->slot_bytes, impl_->layers.source(l), stream);
   }
   const std::size_t z_bytes = std::size_t(k_latent_channels) * t * h * w * sizeof(float);
   impl_->uploader.upload(pers.dev_z, post_quant_z, z_bytes, stream);
@@ -1020,9 +1044,8 @@ DecodeTap Decoder::decode_tile(const float* post_quant_z, int t, int h, int w, v
   Pieces ring_pieces;
   std::unique_ptr<Ring> ring;
   if (!resident) {
-    ring_pieces = Pieces::uniform(impl_->pinned->data() + impl_->layers_base_off_bytes, impl_->slot_bytes,
-                                  k_dec_layers, 1);
-    ring = std::make_unique<Ring>(ring_pieces, k_ring_slots, pers.dev_ring, stream);
+    ring_pieces = impl_->layers.pieces(1);
+    ring = std::make_unique<Ring>(ring_pieces, k_ring_slots, pers.dev_ring, stream, &impl_->uploader);
   }
   DecodeTap tap;
   run_vit_batch(c, ring.get(), nullptr, impl_->precision, 0, pers, impl_->static_bytes, impl_->slot_bytes, 1, 1, 1, t, h,
@@ -1037,13 +1060,13 @@ std::vector<std::uint8_t> Decoder::decode(const float* latent, int t, int h_lat,
                                           std::vector<float>* frames_f32) const {
   const bool need_f32 = (frames_f32 != nullptr);
   const std::size_t limit_bytes =
-      impl_->vram_budget_bytes > 0 ? std::min(impl_->vram_budget_bytes, scratch_bytes) : scratch_bytes;
+      impl_->vram_budget_bytes > 0 ? std::min(usable_decode_budget(impl_->vram_budget_bytes, scratch_bytes), scratch_bytes) : scratch_bytes;
   DecodeChoice choice = select_decode_choice(t, h_lat, w_lat, impl_->static_bytes, impl_->slot_bytes, impl_->precision,
                                              limit_bytes, need_f32);
   const DecodePlan& p = choice.plan;
   const bool resident = choice.resident;
   impl_->ensure_gpu_ready(resident);
-  Pinned::UnpinGuard unpin_guard(!resident ? impl_->pinned.get() : nullptr);
+  Pinned::UnpinGuard unpin_guard(!resident ? impl_->layers.ram() : nullptr);
 
   nn::Ctx c = nn::Ctx::over(scratch, scratch_bytes, stream);
   const PersistentDecode pers = carve_persistent(c, p, impl_->static_bytes, impl_->slot_bytes, resident,
@@ -1052,17 +1075,16 @@ std::vector<std::uint8_t> Decoder::decode(const float* latent, int t, int h_lat,
   gpu::Event start_ev;
   std::array<gpu::Event, k_dec_layers> layer_ready;
   gpu::Stream copy_stream;
-  Pieces ring_pieces;
-  std::unique_ptr<Ring> ring;
   std::vector<std::uint8_t> out_u8;
   gpu::StreamSyncGuard stream_guard{stream};
   PinnedUploader::DrainGuard drain_guard(impl_->uploader, &copy_stream);
+  Pieces ring_pieces;
+  std::unique_ptr<Ring> ring;
   impl_->upload_decode_inputs(p, pers, resident, copy_stream, start_ev, layer_ready, stream);
 
   if (!resident) {
-    ring_pieces = Pieces::uniform(impl_->pinned->data() + impl_->layers_base_off_bytes, impl_->slot_bytes,
-                                  k_dec_layers, p.num_chunks * p.tile_groups);
-    ring = std::make_unique<Ring>(ring_pieces, k_ring_slots, pers.dev_ring, stream);
+    ring_pieces = impl_->layers.pieces(p.num_chunks * p.tile_groups);
+    ring = std::make_unique<Ring>(ring_pieces, k_ring_slots, pers.dev_ring, stream, &impl_->uploader);
   }
   D2hStager stager(impl_->pinned_io->data());
   DecodeChunkState state{.p = p, .pers = pers, .ring = ring.get(),

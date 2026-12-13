@@ -1,5 +1,6 @@
 #pragma once
 
+#include "core/parse.h"
 #include "core/safetensors.h"
 #include "models/h3/config.h"
 
@@ -11,7 +12,12 @@
 #include <string_view>
 #include <vector>
 
-namespace h3::refmod {
+namespace tela::engine {
+struct RefModBuild;
+struct RefModSummary;
+}
+
+namespace tela::refmod {
 
 inline constexpr int k_max_bundle_members = 256;
 inline constexpr int k_max_copies = 10;
@@ -105,11 +111,15 @@ void apply_mask(Item& item, std::span<const std::uint8_t> rgb_mask, int mask_w, 
                 float bg_retention = 0.0f);
 
 Spec parse_spec(std::string_view text);
-std::filesystem::path resolve_path(std::string_view spec, const std::filesystem::path& models_dir);
-std::filesystem::path resolve_save_path(std::string_view out_spec, const std::filesystem::path& models_dir);
+std::filesystem::path resolve_path(std::string_view spec, std::span<const parse::ModelRoot> roots,
+                                   bool emit_log = true);
+std::filesystem::path resolve_path(std::string_view spec, const std::filesystem::path& explicit_models_dir = {},
+                                   bool emit_log = true);
+std::filesystem::path resolve_save_path(std::string_view out_spec, const std::filesystem::path& explicit_models_dir = {});
 
 std::vector<Item> load(const std::filesystem::path& path, ComponentFilter filter = ComponentFilter::all);
 void save(const std::filesystem::path& path, std::span<const Item> items, std::string_view bundle_name = {},
           Dtype store_dtype = Dtype::f32);
+engine::RefModSummary build_bundle(const engine::RefModBuild& req);
 
 }

@@ -1,13 +1,15 @@
 #include "check.h"
 #include "core/safetensors.h"
-#include "engine/options.h"
-#include "engine/stages.h"
+#include "models/h3/options.h"
+#include "models/h3/stages.h"
 #include "kernels/linear/calibrate_int4.h"
 #include "models/h3/dit.h"
+#include "models/h3/dit_weights_internal.h"
 #include "models/common/tokenizer.h"
-#include "models/qwen3vl/qwen3vl_tokens.h"
+#include "models/h3/prompt_format.h"
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstdio>
 #include <cstdint>
@@ -15,37 +17,26 @@
 #include <span>
 #include <stdexcept>
 #include <string>
+#include <tuple>
 #include <vector>
 
 namespace {
 
-using namespace h3;
+using namespace tela;
 namespace fs = std::filesystem;
 
 constexpr const char* k_h3_image_cfg =
     R"({"transformer": {"pdd_steps": 6, "pdd_sigmas": [1.0, 0.9675236940383911, 0.8875485062599182, 0.75, 0.5327739119529724, 0.23200887441635132, 0.0]}})";
 
-void blend_pdd_head(std::span<const float> raw, std::size_t stride, std::span<const float> grid,
-                    int start, int stop, float* out) {
-  if (start < 0 || stop <= start || stride == 0 || std::size_t(stop) * stride > raw.size() ||
-      std::size_t(stop) >= grid.size())
-    throw std::runtime_error("blend_pdd_head: invalid span or buffer size");
-  std::vector<float> weights(static_cast<std::size_t>(stop - start));
-  float dt_sum = 0.f;
-  for (int k = start; k < stop; ++k) {
-    const float dt = grid[k] - grid[k + 1];
-    weights[std::size_t(k - start)] = dt;
-    dt_sum += dt;
+model::StepHead make_pdd_head(int steps, std::vector<float> sigmas = {}) {
+  model::StepHead h{};
+  if (steps > 1) {
+    h.kind = model::HeadKind::pdd;
+    h.pdd_steps = steps;
+    h.pdd_audio_steps = steps;
+    h.pdd_sigmas = std::move(sigmas);
   }
-  if (!(dt_sum > 0.f)) throw std::runtime_error("blend_pdd_head: non-positive dt span");
-  for (float& w : weights) w /= dt_sum;
-  const int first = std::max(start, 1);
-  for (std::size_t i = 0; i < stride; ++i) {
-    float acc = raw[i];
-    for (int k = first; k < stop; ++k)
-      acc += weights[std::size_t(k - start)] * raw[std::size_t(k) * stride + i];
-    out[i] = acc;
-  }
+  return h;
 }
 
 }  // namespace
@@ -92,62 +83,28 @@ int main() {
       require(s0.start == 0 && s0.stop == 2, "multi-step span [0,2)");
       require(s1.start == 2 && s1.stop == 4, "multi-step span [2,4)");
       require(s2.start == 4 && s2.stop == 6, "multi-step span [4,6)");
-
-      constexpr std::size_t stride = 4;
-      std::vector<float> raw(6 * stride);
-      for (int k = 0; k < 6; ++k)
-        for (std::size_t i = 0; i < stride; ++i)
-          raw[std::size_t(k) * stride + i] = float((k + 1) * 10 + int(i));
-
-      std::vector<float> out(stride);
-      blend_pdd_head(raw, stride, grid, 0, 1, out.data());
-      for (std::size_t i = 0; i < stride; ++i)
-        require(std::fabs(out[i] - raw[i]) < 1e-6f, "single step k=0 equals rows[0]");
-
-      blend_pdd_head(raw, stride, grid, 3, 4, out.data());
-      for (std::size_t i = 0; i < stride; ++i)
-        require(std::fabs(out[i] - (raw[i] + raw[3 * stride + i])) < 1e-6f, "single step k=3 equals rows[0]+rows[3]");
-
-      blend_pdd_head(raw, stride, grid, 0, 2, out.data());
-      const double dt0 = double(grid[0]) - double(grid[1]);
-      const double dt1 = double(grid[1]) - double(grid[2]);
-      const double w1 = dt1 / (dt0 + dt1);
-      for (std::size_t i = 0; i < stride; ++i) {
-        const double expect = double(raw[i]) + w1 * double(raw[stride + i]);
-        require(std::fabs(double(out[i]) - expect) < 1e-5, "multi-step [0,2) dt-weighted blend");
-      }
-
-      blend_pdd_head(raw, stride, grid, 1, 4, out.data());
-      const double d1 = double(grid[1]) - double(grid[2]);
-      const double d2 = double(grid[2]) - double(grid[3]);
-      const double d3 = double(grid[3]) - double(grid[4]);
-      const double dsum = d1 + d2 + d3;
-      for (std::size_t i = 0; i < stride; ++i) {
-        const double expect = double(raw[i]) + (d1 / dsum) * double(raw[1 * stride + i]) +
-                              (d2 / dsum) * double(raw[2 * stride + i]) + (d3 / dsum) * double(raw[3 * stride + i]);
-        require(std::fabs(double(out[i]) - expect) < 1e-5, "multi-step [1,4) dt-weighted blend");
-      }
     }
 
     {
       const std::vector<float> pdd_sigmas = {1.0f, 0.9675237f, 0.8875485f, 0.75f, 0.5327739f, 0.2320089f, 0.0f};
-      engine::Options img_opts;
-      engine::apply_pdd_defaults(img_opts, 6, pdd_sigmas, false);
+      const model::StepHead pdd6 = make_pdd_head(6, pdd_sigmas);
+      model::Options img_opts;
+      require(std::string_view(model::apply_head_defaults(img_opts, pdd6, false)) == "pdd", "PDD source provenance");
       require(img_opts.pack.knots == pdd_sigmas, "PDD default knots");
       require(img_opts.pack.sampler == model::Sampler::euler && img_opts.sampler_name == "euler", "PDD default euler");
       require(img_opts.cfg_scale == 1.0f, "PDD default cfg=1.0");
       require(img_opts.pack.audio_mode == engine::AudioMode::none, "PDD default audio=none");
       require(img_opts.pack.is_image_model && img_opts.pack.megapixels == 16.0, "H3-Image default 16 MP");
 
-      h3_inputs t2i{};
+      tela_inputs t2i{};
       t2i.prompt = "portrait";
       t2i.frames = 1;
       const engine::Geometry g_t2i = engine::geometry(t2i, img_opts.pack);
       require(g_t2i.width == 4096 && g_t2i.height == 4096, "16 MP pure T2I must be 4096x4096");
 
       const std::vector<std::uint8_t> dummy_rgb(3 * 300 * 400, 0);
-      h3_picture ref34{dummy_rgb.data(), 300, 400, 0.0};
-      h3_inputs edit34{};
+      tela_picture ref34{dummy_rgb.data(), 300, 400, 0.0};
+      tela_inputs edit34{};
       edit34.prompt = "edit";
       edit34.frames = 1;
       edit34.sheets = &ref34;
@@ -161,8 +118,8 @@ int main() {
 
       const std::vector<std::string_view> custom_pairs = {
           "knots=1.0,0.5,0.0", "sampler=lcm", "cfg=3.5", "megapixels=1.0", "audio=generate", "image_vae=off"};
-      engine::Options custom = engine::parse(custom_pairs);
-      engine::apply_pdd_defaults(custom, 6, pdd_sigmas, false);
+      model::Options custom = model::parse(custom_pairs);
+      require(model::apply_head_defaults(custom, pdd6, false) == nullptr, "explicit knots keeps null source");
       require(custom.pack.knots.size() == 3, "explicit knots preserved");
       require(custom.pack.sampler == model::Sampler::lcm, "explicit sampler preserved");
       require(custom.cfg_scale == 3.5f, "explicit cfg preserved");
@@ -170,8 +127,8 @@ int main() {
       require(custom.pack.audio_mode == engine::AudioMode::generate, "explicit audio mode preserved");
       require(custom.image_vae.empty(), "explicit image_vae=off preserved");
 
-      engine::Options vid_opts;
-      engine::apply_pdd_defaults(vid_opts, 1, {}, true);
+      model::Options vid_opts;
+      require(model::apply_head_defaults(vid_opts, make_pdd_head(1), true) == nullptr, "plain head returns null");
       require(!vid_opts.pack.is_image_model && vid_opts.pack.megapixels == 0.92, "video checkpoint keeps 0.92 MP");
     }
 
@@ -189,8 +146,8 @@ int main() {
       ps.is_image_model = true;
       ps.megapixels = 16.0;
       const std::vector<std::uint8_t> dummy_rgb(3 * 640 * 768, 0);
-      h3_picture explicit_ref{dummy_rgb.data(), 640, 768, double(640 * 768) / (1024.0 * 1024.0)};
-      h3_inputs in{};
+      tela_picture explicit_ref{dummy_rgb.data(), 640, 768, double(640 * 768) / (1024.0 * 1024.0)};
+      tela_inputs in{};
       in.prompt = "edit";
       in.frames = 1;
       in.width = 1024;
@@ -204,10 +161,11 @@ int main() {
     }
 
     {
-      const text_encoder::Tokenizer tok(check::repo("native/assets/qwen2-tokenizer"), text_encoder::h3_added_tokens());
+      const auto cfg = text_encoder::Config::qwen3vl_32b();
+      const text_encoder::Tokenizer tok(check::repo("native/assets/qwen2-tokenizer"), model::prompt_format::added_tokens());
       const text_encoder::Picture pic{nullptr, 512, 512, {}};
-      const text_encoder::Tokens t_video = text_encoder::present(tok, pic);
-      const text_encoder::Tokens t_image = text_encoder::present(tok, pic, "Picture %d: ");
+      const text_encoder::Tokens t_video = model::prompt_format::format_sheets(tok, pic, cfg);
+      const text_encoder::Tokens t_image = model::prompt_format::format_sheets(tok, pic, cfg, "Picture %d: ");
       const std::vector<std::int32_t> want_video = tok.encode("<Picture 1>: ");
       const std::vector<std::int32_t> want_image = tok.encode("Picture 1: ");
       require(want_video != want_image, "video and image picture prefixes must tokenize differently");
@@ -222,18 +180,18 @@ int main() {
         std::FILE* f = std::fopen(p.string().c_str(), "wb");
         if (f) std::fclose(f);
       };
-      touch(tmp.dir / "vae" / engine::k_minimax_image_vae_file);
-      require(engine::find_default_image_vae(tmp.dir).filename() == engine::k_minimax_image_vae_file,
+      touch(tmp.dir / "vae" / model::k_minimax_image_vae_file);
+      require(model::find_default_image_vae(tmp.dir).filename() == model::k_minimax_image_vae_file,
               "falls back to official minimax_h3_image_vae_fp16 when ostris is absent");
-      touch(tmp.dir / "vae" / engine::k_ostris_image_vae_file);
-      require(engine::find_default_image_vae(tmp.dir).filename() == engine::k_ostris_image_vae_file,
+      touch(tmp.dir / "vae" / model::k_ostris_image_vae_file);
+      require(model::find_default_image_vae(tmp.dir).filename() == model::k_ostris_image_vae_file,
               "prefers ostris_h3_image_vae_fp16 over official minimax_h3_image_vae_fp16");
-      engine::Options o;
+      model::Options o;
       o.models = tmp.dir;
       o.image_vae = "auto";
-      engine::apply_pdd_defaults(o, 6, {}, false);
-      require(o.image_vae.filename() == engine::k_ostris_image_vae_file,
-              "apply_pdd_defaults picks ostris_h3_image_vae_fp16 by default");
+      (void)model::apply_head_defaults(o, make_pdd_head(6), false);
+      require(o.image_vae.filename() == model::k_ostris_image_vae_file,
+              "apply_head_defaults picks ostris_h3_image_vae_fp16 by default");
     }
 
     {
@@ -255,6 +213,121 @@ int main() {
       require(it != st.metadata().end(), "exported W4A4 file must preserve __metadata__[\"config\"]");
       const model::PddConfig parsed = model::parse_pdd_config(it->second, 6 * model::video_in);
       require(parsed.steps == 6 && parsed.sigmas.size() == 7, "round-tripped config metadata parses identically");
+    }
+
+    {
+      constexpr const char* k_omni_cfg = R"({"transformer": {"pdd_steps": 32}})";
+      struct ParseCase { const char* cfg; std::int64_t v_rows; std::int64_t a_rows; int steps; int audio_steps; };
+      for (const ParseCase& c : std::initializer_list<ParseCase>{
+               {k_omni_cfg, 32 * model::video_in, 32 * model::audio_in, 32, 32},
+               {"", 32 * model::video_in, 32 * model::audio_in, 32, 32},
+               {k_omni_cfg, 32 * model::video_in, model::audio_in, 32, 1},
+               {"", model::video_in, model::audio_in, 1, 1},
+           }) {
+        const model::PddConfig got = model::parse_pdd_config(c.cfg, c.v_rows, c.a_rows);
+        require(got.steps == c.steps && got.audio_steps == c.audio_steps && got.sigmas.empty(), "Omni PDD config");
+      }
+      for (const auto& [cfg, v_rows, a_rows] : std::initializer_list<std::tuple<const char*, std::int64_t, std::int64_t>>{
+               {k_omni_cfg, 32 * model::video_in, model::audio_in + 7},
+               {k_omni_cfg, 32 * model::video_in, 6 * model::audio_in},
+               {"", model::video_in, 32 * model::audio_in},
+           }) {
+        require(!check::error_of([&] { (void)model::parse_pdd_config(cfg, v_rows, a_rows); }).empty(),
+                "invalid audio_out rows must throw");
+      }
+
+      const check::ScratchDir tmp("pdd_omni_st");
+      const fs::path p = tmp.dir / "omni_32bin.safetensors";
+      const std::vector<float> zeros(std::size_t(32) * model::video_in, 0.f);
+      const std::vector<TensorSpec> specs = {
+          {"adaln_t_table", "F32", {4}, 4 * sizeof(float)},
+          {"audio_patch_proj.weight", "F32", {1}, sizeof(float)},
+          {"final_layer.video_out.weight", "F32", {32 * model::video_in, 1}, std::size_t(32) * model::video_in * sizeof(float)},
+          {"final_layer.audio_out.weight", "F32", {32 * model::audio_in, 1}, std::size_t(32) * model::audio_in * sizeof(float)},
+      };
+      const std::pair<std::string, std::string> meta[] = {{"config", k_omni_cfg}};
+      SafetensorsStreamWriter writer(p, specs, meta);
+      for (const TensorSpec& s : specs) writer.write_host(zeros.data(), s.bytes);
+      writer.finish();
+      const Safetensors st(p);
+      lora::Stack empty_stack;
+      Heap unused_heap;
+      std::optional<Safetensors> no_overlay;
+      const model::detail::Load l = model::detail::make_load(p, st, empty_stack, unused_heap, nullptr, {}, no_overlay);
+      const model::PddConfig det = model::detail::detect_pdd_config(st, l);
+      require(det.steps == 32 && det.audio_steps == 32 && det.sigmas.empty() && !model::detail::is_image_checkpoint(st, l),
+              "detect_pdd_config reads 32-bin Omni video+audio heads and keeps video classification");
+    }
+
+    {
+      const std::vector<float> gv32 = model::pdd_grid(32, model::shift_video);
+      const std::vector<float> ga32 = model::pdd_grid(32, model::shift_audio);
+      const std::vector<float> s8 = model::pdd_grid(8, model::shift_video);
+      require(gv32.size() == 33 && ga32.size() == 33 && std::fabs(ga32.front() - 1.f) < 1e-6f && ga32.back() == 0.f,
+              "32-bin PDD grid endpoints");
+      for (std::size_t i = 1; i < ga32.size(); ++i) require(ga32[i] < ga32[i - 1], "audio grid strictly decreases");
+      for (int step = 0; step < 8; ++step) {
+        const model::PddBlend vb = model::plan_pdd_blend(gv32, 32, s8[step], s8[step + 1]);
+        const model::PddBlend ab = model::plan_pdd_blend({}, 32, s8[step], s8[step + 1], model::shift_video, model::shift_audio);
+        require(vb.start == step * 4 && vb.count == 4 && ab.start == step * 4 && ab.count == 4, "8-step covers 4 bins");
+        const float dt_tot = ga32[ab.start] - ga32[ab.start + ab.count];
+        float wsum = 0.f;
+        for (int k = 0; k < ab.count; ++k) {
+          require(std::fabs(ab.weights[k] - (ga32[ab.start + k] - ga32[ab.start + k + 1]) / dt_tot) < 1e-5f,
+                  "audio blend weights follow shift_audio dt");
+          wsum += ab.weights[k];
+        }
+        require(std::fabs(wsum - 1.f) < 1e-5f && std::fabs(ab.weights[0] - vb.weights[0]) > 1e-3f,
+                "audio blend weights sum to 1 and diverge from shift_video");
+      }
+      for (int k = 0; k < 32; ++k) {
+        const model::PddBlend ab = model::plan_pdd_blend({}, 32, gv32[k], gv32[k + 1], model::shift_video, model::shift_audio);
+        require(ab.start == k && ab.count == 1 && std::fabs(ab.weights[0] - 1.f) < 1e-6f, "32-step selects audio bin 1:1");
+      }
+      const model::PddBlend unshifted = model::plan_pdd_blend({}, 32, s8[0], s8[1], model::shift_video, 0.f);
+      const model::PddBlend video0 = model::plan_pdd_blend(gv32, 32, s8[0], s8[1]);
+      const model::PddBlend explicit_shifted = model::plan_pdd_blend(gv32, 32, s8[0], s8[1], model::shift_video, model::shift_audio);
+      const model::PddBlend audio0 = model::plan_pdd_blend({}, 32, s8[0], s8[1], model::shift_video, model::shift_audio);
+      require(unshifted.start == video0.start && unshifted.count == video0.count &&
+                  std::fabs(unshifted.weights[0] - video0.weights[0]) < 1e-6f &&
+                  explicit_shifted.start == audio0.start && explicit_shifted.count == audio0.count &&
+                  std::fabs(explicit_shifted.weights[0] - audio0.weights[0]) < 1e-5f,
+              "unshifted and explicit-sigma shifted audio blends match");
+    }
+
+    {
+      model::Options omni_opts;
+      const model::StepHead omni32 = make_pdd_head(32);
+      (void)model::apply_head_defaults(omni_opts, omni32, true);
+      require(!omni_opts.pack.is_image_model && omni_opts.pack.audio_mode != engine::AudioMode::none &&
+                  omni_opts.pack.sampler == model::Sampler::euler && omni_opts.sampler_name == "euler" &&
+                  omni_opts.cfg_scale == 1.0f && omni_opts.pack.megapixels == 0.92,
+              "Omni PDD defaults keep video/audio mode, 0.92 MP, euler, cfg=1");
+      tela_inputs default_frames_in{};
+      default_frames_in.prompt = "clip";
+      require(engine::geometry(default_frames_in, omni_opts.pack).frames == 73,
+              "Omni PDD with frames=0 keeps 73-frame video default");
+      const std::vector<float> img_sigmas = {1.f, 0.9675237f, 0.8875485f, 0.75f, 0.5327739f, 0.2320089f, 0.f};
+      model::Options img_opts;
+      (void)model::apply_head_defaults(img_opts, make_pdd_head(6, img_sigmas), false);
+      require(engine::geometry(default_frames_in, img_opts.pack).frames == 1,
+              "image-only PDD with frames=0 still defaults to 1 frame");
+      const std::vector<std::string_view> custom_omni_pairs = {"sampler=lcm", "cfg=2.5", "audio=none"};
+      model::Options custom_omni = model::parse(custom_omni_pairs);
+      (void)model::apply_head_defaults(custom_omni, omni32, true);
+      require(custom_omni.pack.sampler == model::Sampler::lcm && custom_omni.cfg_scale == 2.5f &&
+                  custom_omni.pack.audio_mode == engine::AudioMode::none,
+              "explicit sampler/cfg/audio preserved on Omni");
+
+      model::StepHead pdd_null_test = make_pdd_head(6, img_sigmas);
+      const __nv_bfloat16 dummy_w{};
+      const float dummy_b = 0.f;
+      pdd_null_test.video_w = &dummy_w;
+      pdd_null_test.video_b = &dummy_b;
+      const model::StepInterval multi_bin{img_sigmas[0], img_sigmas[2], model::shift_video, model::shift_video};
+      require(!check::error_of([&] {
+        (void)model::select_head(pdd_null_test, false, multi_bin, model::HeadScratch{}, nullptr);
+      }).empty(), "select_head must throw when dyn_w/dyn_b scratch is null on multi-bin PDD blend");
     }
   });
 }

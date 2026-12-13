@@ -6,21 +6,37 @@
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
 
+#include <algorithm>
 #include <span>
 #include <vector>
 
-namespace h3::model {
+namespace tela::model {
 
 struct DwdCapture {
   __nv_bfloat16* video_h = nullptr;
   float* t_emb = nullptr;
 };
 
-void evaluate_with_capture(Model& model, const Request& request, int step, const plan::Settings& attention,
-                           const float* x_in, float* denoised, const DwdCapture* capture, cudaStream_t stream);
+void evaluate_with_capture(Model& model, const Request& request, int eval_idx, int eval_count,
+                           const EvalPoint& eval, const plan::Settings& attention, const float* x_in,
+                           float* denoised, const DwdCapture* capture, cudaStream_t stream);
 
-void step_euler(const Request& request, const Latents& latents, int step, const float* denoised, float* x,
-                cudaStream_t stream);
+plan::Settings effective_step_attention(const Request& request, const plan::Settings& attention,
+                                        bool log_disable = false);
+
+struct PinSpan {
+  int begin = 0;
+  int end = 0;
+
+  bool empty() const noexcept { return end <= begin; }
+  int len() const noexcept { return end - begin; }
+  bool operator==(const PinSpan&) const noexcept = default;
+};
+
+inline PinSpan carry_span(int held, int carry) noexcept {
+  const int n = std::clamp(carry, 0, held);
+  return {held - n, held};
+}
 
 struct ContextWindow {
   layout::Layout layout;
@@ -31,14 +47,16 @@ struct ContextWindow {
   std::vector<float> video_weights;
   std::vector<float> audio_weights;
   std::vector<__nv_bfloat16> text;
-  int pin_video_t = 0;
-  int pin_audio_t = 0;
+  PinSpan pin_video;
+  PinSpan pin_audio;
 };
 
+plan::Settings windowed_attention(plan::Settings attention) noexcept;
+
 Request make_window_request(const Request& base, const ContextWindow& win);
-Request make_window_request(const Request& base, std::span<const ContextWindow> windows);
+Request make_window_request(const Request& base, std::span<const ContextWindow> windows, int seq_steps);
 
 Result render_windowed(Model& model, const Request& base, std::span<const ContextWindow> windows,
-                       const plan::Settings& attention, cudaStream_t stream);
+                       const plan::Settings& attention, cudaStream_t stream, int seq_steps);
 
 }

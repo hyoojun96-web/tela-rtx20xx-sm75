@@ -9,10 +9,11 @@
 #include "core/sha256.h"
 #include "gpu/profile.h"
 #include "kernels/linear/linear.h"
-#include "layout/layout.h"
-#include "lora/ref_branch.h"
+#include "models/h3/layout.h"
+#include "models/h3/ref_lora.h"
 #include "models/h3/dit_graph.h"
 #include "models/h3/dit.h"
+#include "models/h3/lora_policy.h"
 #include "plan/plan.h"
 #include "test_gpu_utils.h"
 
@@ -32,8 +33,8 @@
 #include <string>
 #include <vector>
 
-using namespace h3;
-using namespace h3::model;
+using namespace tela;
+using namespace tela::model;
 
 namespace {
 
@@ -235,6 +236,8 @@ struct SyntheticDit {
     shared.k_norm = alloc_bf16(head_dim, 0.05f, 1.0f);
     shared.adaln = alloc_bf16(std::size_t(k_adaln_rows) * curve_dim, 0.01f);
     shared.adaln_bias = alloc_f32(k_adaln_rows, 0.01f);
+    shared.base_adaln = shared.adaln;
+    shared.base_adaln_bias = shared.adaln_bias;
     for (int i = 0; i < block_count; ++i) model.weights.blocks[i] = shared;
 
     RefinerBlock rblk{};
@@ -261,18 +264,24 @@ struct SyntheticDit {
       w.inv_freq = p;
     }
     w.has_audio = true;
-    w.pdd_steps = 1;
-    w.video_patch = alloc_bf16(std::size_t(hidden) * video_in, 0.01f);
-    w.video_patch_bias = alloc_f32(hidden, 0.01f);
-    w.audio_patch = alloc_bf16(std::size_t(hidden) * audio_in, 0.01f);
-    w.audio_patch_bias = alloc_f32(hidden, 0.01f);
+    w.head.kind = HeadKind::plain;
+    w.head.pdd_steps = 1;
+    w.io.video_patch = alloc_bf16(std::size_t(hidden) * video_in, 0.01f);
+    w.io.video_patch_bias = alloc_f32(hidden, 0.01f);
+    w.io.audio_patch = alloc_bf16(std::size_t(hidden) * audio_in, 0.01f);
+    w.io.audio_patch_bias = alloc_f32(hidden, 0.01f);
     w.head_norm = alloc_bf16(hidden, 0.05f, 1.0f);
-    w.head_adaln = alloc_bf16(std::size_t(2 * hidden) * curve_dim, 0.01f);
-    w.head_adaln_bias = alloc_f32(2 * hidden, 0.01f);
-    w.video_head = alloc_bf16(std::size_t(video_in) * hidden, 0.01f);
-    w.video_head_bias = alloc_f32(video_in, 0.01f);
-    w.audio_head = alloc_bf16(std::size_t(audio_in) * hidden, 0.01f);
-    w.audio_head_bias = alloc_f32(audio_in, 0.01f);
+    w.io.head_adaln = alloc_bf16(std::size_t(2 * hidden) * curve_dim, 0.01f);
+    w.io.head_adaln_bias = alloc_f32(2 * hidden, 0.01f);
+    w.base_io = w.io;
+    w.head.video_w = alloc_bf16(std::size_t(video_in) * hidden, 0.01f);
+    w.head.video_b = alloc_f32(video_in, 0.01f);
+    w.head.audio_w = alloc_bf16(std::size_t(audio_in) * hidden, 0.01f);
+    w.head.audio_b = alloc_f32(audio_in, 0.01f);
+    w.head.base_video_w = w.head.video_w;
+    w.head.base_video_b = w.head.video_b;
+    w.head.base_audio_w = w.head.audio_w;
+    w.head.base_audio_b = w.head.audio_b;
     CUDA_CHECK(cudaStreamSynchronize(stream));
   }
 };
@@ -492,6 +501,56 @@ void verify_precision_parity(const gpu::Facts& facts, const char* label, linear:
               ref_cfg2_sha.substr(0, 12).c_str());
 }
 
+void verify_swiglu_quant_toggle(const gpu::Facts& facts, cudaStream_t stream) {
+  if (!linear::swiglu_quant_supported(linear::Format::int8, linear::Path::base)) {
+    check::require(facts.cc < 86, "swiglu_quant_supported(int8, base) must be true on sm_86+");
+    std::printf("swiglu-quant toggle  skipped (requires sm_80+)\n");
+    return;
+  }
+  SyntheticDit dit;
+  dit.build(facts, linear::Format::int8, linear::Path::base, stream);
+  const std::vector<float> sigmas = {1.0f, 0.75f, 0.50f, 0.25f, 0.0f};
+  const Request req = make_request(16, 1, 8, 8, 8, sigmas);
+
+  plan::Settings on_eager, off_eager;
+  on_eager.cuda_graph = off_eager.cuda_graph = plan::CudaGraph::off;
+  plan::set(off_eager, "swiglu-quant", "off", block_count);
+  plan::Settings on_graph = on_eager, off_graph = off_eager;
+  on_graph.cuda_graph = off_graph.cuda_graph = plan::CudaGraph::on;
+
+  perf::state().reset();
+  prepare(dit.model, req, on_eager, 0, stream);
+  const Result on_ref = render(dit.model, req, on_eager, stream);
+  check::require(perf::state().swiglu_quant.seen && !perf::state().swiglu_quant.off,
+                 "swiglu-quant=on must run the fused SwiGLU-quant kernel on INT8");
+  perf::state().reset();
+  prepare(dit.model, req, off_eager, 0, stream);
+  const Result off_ref = render(dit.model, req, off_eager, stream);
+  const perf::Fusion& sq = perf::state().swiglu_quant;
+  const char* sq_reason = sq.reason.load();
+  check::require(sq.off && !sq.warn_off && sq_reason != nullptr && std::string(sq_reason) == "user",
+                 "swiglu-quant=off must report swiglu_quant=OFF(user) without a fallback warning");
+  check::require(result_sha256(on_ref) != result_sha256(off_ref),
+                 "swiglu-quant=off must change INT8 numerics, otherwise the graph-key check below proves nothing");
+
+  perf::state().reset();
+  prepare(dit.model, req, on_graph, 0, stream);
+  const Result on_got = render(dit.model, req, on_graph, stream);
+  check::require(result_sha256(on_got) == result_sha256(on_ref), "swiglu-quant=on graph diverged from eager");
+  for (int pass = 0; pass < 2; ++pass) {
+    perf::state().reset();
+    prepare(dit.model, req, off_graph, 0, stream);
+    const Result off_got = render(dit.model, req, off_graph, stream);
+    check::require(max_abs_diff(off_got.video, off_ref.video) == 0.0 && max_abs_diff(off_got.audio, off_ref.audio) == 0.0 &&
+                       result_sha256(off_got) == result_sha256(off_ref),
+                   "swiglu-quant=off graph pass " + std::to_string(pass) + " replayed a swiglu-quant=on graph");
+    check::require(pass == 1 || perf::state().cuda_graph.captures >= 1,
+                   "swiglu-quant=off must capture its own graph, got " + perf::state().cuda_graph_summary());
+  }
+  std::printf("swiglu-quant toggle  on_sha=%s  off_sha=%s  graph==eager  ok\n",
+              result_sha256(on_ref).substr(0, 12).c_str(), result_sha256(off_ref).substr(0, 12).c_str());
+}
+
 void verify_qkv_chunk_and_gates(const gpu::Facts& facts, cudaStream_t stream) {
   SyntheticDit dit;
   dit.build(facts, linear::Format::int8, linear::Path::base, stream);
@@ -581,7 +640,7 @@ void verify_qkv_chunk_and_gates(const gpu::Facts& facts, cudaStream_t stream) {
   {
     const std::filesystem::path lora_path = write_dummy_ref_lora();
     const Request ref_req = make_request(16, 1, 8, 8, 8, sigmas, 0.f, 0, 16);
-    dit.model.ref_lora = lora::RefBranch::open(lora_path, {block_count, hidden, ffn, heads, head_dim}, 1.0f);
+    dit.model.ref_lora = model::RefLora::open(lora_path, {block_count, hidden, ffn, heads, head_dim}, 1.0f);
     plan::Settings on_attn;
     on_attn.cuda_graph = plan::CudaGraph::on;
     perf::state().reset();
@@ -603,7 +662,7 @@ void verify_qkv_chunk_and_gates(const gpu::Facts& facts, cudaStream_t stream) {
     on_attn.cuda_graph = plan::CudaGraph::on;
     prepare(dit.model, req, on_attn, 0, stream);
     dit.model.resident_blocks = block_count - 1;
-    const GraphGate g_stream = check_graph_gate(dit.model, req, 1, 4, on_attn, stream);
+    const GraphGate g_stream = check_graph_gate(dit.model, req, 1, 4, 0.5f, on_attn, stream);
     check::require(!g_stream.eligible && std::strcmp(g_stream.reason, "streamed_blocks") == 0,
                    "streamed_blocks gate mismatch");
     dit.model.resident_blocks = block_count;
@@ -615,20 +674,176 @@ void verify_qkv_chunk_and_gates(const gpu::Facts& facts, cudaStream_t stream) {
     plan::set(spark_attn, "spark-min-rows", "64", block_count);
     plan::set(spark_attn, "spark-warmup", "0", block_count);
     spark_attn.cuda_graph = plan::CudaGraph::on;
-    const GraphGate g_spark = check_graph_gate(dit.model, spark_req, 1, 4, spark_attn, stream);
+    const GraphGate g_spark = check_graph_gate(dit.model, spark_req, 1, 4, 0.5f, spark_attn, stream);
     check::require(!g_spark.eligible && std::strcmp(g_spark.reason, "spark_reblock") == 0,
                    std::string("spark_reblock gate mismatch: ") + (g_spark.reason ? g_spark.reason : "eligible"));
 
     Request big_req;
-    big_req.layout.rows = k_auto_max_tokens + 1;
+    big_req.layout.rows = 30435;
     plan::Settings auto_big;
     auto_big.cuda_graph = plan::CudaGraph::auto_;
-    const GraphGate g_big = check_graph_gate(dit.model, big_req, 1, 4, auto_big, stream);
-    check::require(!g_big.eligible && std::strcmp(g_big.reason, "tokens_above_auto") == 0,
-                   "tokens_above_auto gate mismatch");
+
+    const int saved_cc = dit.model.profile.facts.cc;
+    dit.model.profile.facts.cc = 89;
+    const GraphGate g_short = check_graph_gate(dit.model, big_req, 1, 4, 0.5f, auto_big, stream);
+    check::require(!g_short.eligible && std::strcmp(g_short.reason, "short_run") == 0,
+                   std::string("sm<90 4-step large auto gate mismatch: ") +
+                       (g_short.reason ? g_short.reason : "eligible"));
+
+    const GraphGate g_long = check_graph_gate(dit.model, big_req, 1, 8, 0.5f, auto_big, stream);
+    check::require(g_long.eligible,
+                   std::string("sm<90 8-step large auto gate must be eligible, got: ") +
+                       (g_long.reason ? g_long.reason : "null"));
+
+    dit.model.profile.facts.cc = 120;
+    const GraphGate g_bw = check_graph_gate(dit.model, big_req, 1, 4, 0.5f, auto_big, stream);
+    check::require(g_bw.eligible,
+                   std::string("sm>=90 4-step large auto gate must be eligible, got: ") +
+                       (g_bw.reason ? g_bw.reason : "null"));
+    dit.model.profile.facts.cc = saved_cc;
+
+    const std::size_t saved_budget = dit.model.vram_budget;
+    dit.model.vram_budget = 1;
+    const GraphGate g_low = check_graph_gate(dit.model, big_req, 1, 8, 0.5f, auto_big, stream);
+    dit.model.vram_budget = saved_budget;
+    check::require(!g_low.eligible && std::strcmp(g_low.reason, "low_vram") == 0,
+                   std::string("low_vram gate mismatch: ") + (g_low.reason ? g_low.reason : "eligible"));
   }
 
-  std::printf("gates & qkv_chunk ok (disabled, default_stream, single_step, reuse_cache, ref_lora, streamed_blocks, spark_reblock, tokens_above_auto)\n");
+  std::printf("gates & qkv_chunk ok (disabled, default_stream, single_step, reuse_cache, ref_lora, streamed_blocks, spark_reblock, short_run, auto_vram_gate)\n");
+}
+
+void verify_graph_replay_and_pdl_telemetry(const gpu::Facts& facts, cudaStream_t stream) {
+  for (auto [label, fmt] :
+       std::array<std::pair<const char*, linear::Format>, 2>{{{"int8", linear::Format::int8},
+                                                              {"bf16", linear::Format::bf16}}}) {
+    SyntheticDit dit;
+    dit.build(facts, fmt, linear::Path::base, stream);
+    const std::vector<float> sigmas = {1.0f, 0.8f, 0.6f, 0.4f, 0.2f, 0.0f};
+    const Request req = make_request(16, 1, 8, 8, 8, sigmas);
+
+    plan::Settings eager_attn, auto_attn;
+    eager_attn.cuda_graph = plan::CudaGraph::off;
+    auto_attn.cuda_graph = plan::CudaGraph::auto_;
+
+    prepare(dit.model, req, eager_attn, 0, stream);
+    const Result ref = render(dit.model, req, eager_attn, stream);
+
+    for (int pass = 0; pass < 5; ++pass) {
+      perf::state().reset();
+      prepare(dit.model, req, auto_attn, 0, stream);
+      const Result got = render(dit.model, req, auto_attn, stream);
+      check::require(max_abs_diff(got.video, ref.video) == 0.0 && max_abs_diff(got.audio, ref.audio) == 0.0,
+                     std::string("graph_replay ") + label + " pass " + std::to_string(pass) +
+                         ": rel_l2 != 0 vs eager");
+      check::require(perf::state().cuda_graph.replays >= 4 && perf::state().cuda_graph.nodes > 0,
+                     std::string("graph_replay ") + label + " pass " + std::to_string(pass) +
+                         ": expected >=4 replays with nodes>0, got " + perf::state().cuda_graph_summary());
+    }
+
+    check::require(dit.model.graph_cache && !dit.model.graph_cache->entries.empty(),
+                   std::string("graph_replay ") + label + ": expected cached graph entry");
+    auto& cached_entry = dit.model.graph_cache->entries.front();
+    if (facts.cc >= 90) {
+      check::require(cached_entry.payload.pdl_launches > 0,
+                     std::string("graph_replay ") + label + ": expected captured pdl_launches > 0 on sm >= 90");
+    }
+    const std::size_t expected_pdl_per_step =
+        cached_entry.payload.pdl_launches > 0 ? cached_entry.payload.pdl_launches : 17u;
+    cached_entry.payload.pdl_launches = expected_pdl_per_step;
+    perf::state().reset();
+    prepare(dit.model, req, auto_attn, 0, stream);
+    const Result warm = render(dit.model, req, auto_attn, stream);
+    check::require(max_abs_diff(warm.video, ref.video) == 0.0 && max_abs_diff(warm.audio, ref.audio) == 0.0,
+                   std::string("graph_replay ") + label + " warm pdl pass: rel_l2 != 0");
+    const std::size_t warm_pdl = perf::state().pdl.launches.load(std::memory_order_acquire);
+    const bool pdl_ok =
+        facts.cc < 90 ? (warm_pdl == expected_pdl_per_step * 5u) : (warm_pdl >= expected_pdl_per_step * 5u);
+    check::require(pdl_ok,
+                   std::string("graph_replay ") + label + ": warm replay must accumulate pdl.launches per step");
+  }
+  std::printf("graph_replay_and_pdl_telemetry  5x capture+replay (int8+bf16) rel_l2=0  warm_pdl_replay  ok\n");
+}
+
+void verify_horizon_basis_graph_and_hotswap(const gpu::Facts& facts, cudaStream_t stream) {
+  const check::ScratchDir tmp("graph_anyflow2");
+  const auto write_af = [&](const std::filesystem::path& p, bool valid_audio) {
+    constexpr int k_rank = 8, k_basis = 8;
+    std::vector<__nv_bfloat16> qa(std::size_t(k_rank) * hidden, __float2bfloat16_rn(0.002f));
+    std::vector<__nv_bfloat16> qb(std::size_t(k_inner) * k_rank, __float2bfloat16_rn(0.002f));
+    std::vector<__nv_bfloat16> va(std::size_t(k_rank) * hidden, __float2bfloat16_rn(0.01f));
+    std::vector<__nv_bfloat16> vb(std::size_t(k_basis) * video_in * k_rank, __float2bfloat16_rn(0.01f));
+    std::vector<__nv_bfloat16> aa(std::size_t(k_rank) * hidden, __float2bfloat16_rn(0.01f));
+    std::vector<__nv_bfloat16> ab(std::size_t(k_basis) * audio_in * k_rank, __float2bfloat16_rn(0.01f));
+    std::vector<std::pair<std::string, TensorView>> views = {
+        {"transformer_blocks.0.attn.to_q.lora_A.weight",
+         {Dtype::bf16, {k_rank, hidden}, reinterpret_cast<const std::byte*>(qa.data()), qa.size() * 2, 0}},
+        {"transformer_blocks.0.attn.to_q.lora_B.weight",
+         {Dtype::bf16, {k_inner, k_rank}, reinterpret_cast<const std::byte*>(qb.data()), qb.size() * 2, 0}},
+        {"proj_out.basis_proj.lora_A.weight",
+         {Dtype::bf16, {k_rank, hidden}, reinterpret_cast<const std::byte*>(va.data()), va.size() * 2, 0}},
+        {"proj_out.basis_proj.lora_B.weight",
+         {Dtype::bf16, {k_basis * video_in, k_rank}, reinterpret_cast<const std::byte*>(vb.data()), vb.size() * 2, 0}},
+    };
+    if (valid_audio) {
+      views.push_back({"audio_proj_out.basis_proj.lora_A.weight",
+                       {Dtype::bf16, {k_rank, hidden}, reinterpret_cast<const std::byte*>(aa.data()), aa.size() * 2, 0}});
+      views.push_back({"audio_proj_out.basis_proj.lora_B.weight",
+                       {Dtype::bf16, {k_basis * audio_in, k_rank}, reinterpret_cast<const std::byte*>(ab.data()),
+                        ab.size() * 2, 0}});
+    }
+    const std::vector<std::pair<std::string, std::string>> meta = {
+        {"horizon_basis", "triangular"}, {"horizon_final_step_scale", "0.6"}};
+    write_safetensors(p, views, meta);
+  };
+
+  const std::filesystem::path ok_af = tmp.dir / "af2_ok.safetensors";
+  const std::filesystem::path bad_af = tmp.dir / "af2_bad.safetensors";
+  write_af(ok_af, true);
+  write_af(bad_af, false);
+
+  SyntheticDit dit;
+  dit.build(facts, linear::Format::int8, linear::Path::base, stream);
+  const auto lins = model::linears();
+  const lora::Stack ok_stack =
+      lora::open(std::array{lora::File{ok_af, 1.f, lora::Apply::branch}}, lins, model::lora_policy());
+  attach_branches(dit.model, ok_stack, stream);
+  check::require(dit.model.weights.head.kind == HeadKind::horizon_basis && !dit.model.weights.head.basis_in_main_heap,
+                 "branch AnyFlow2 attached to branch_heap");
+
+  const Request req4 = make_request(16, 1, 8, 8, 8, shifted_schedule(4, 12.f, 1.f, 0.6f));
+  plan::Settings eager_attn, graph_attn;
+  eager_attn.cuda_graph = plan::CudaGraph::off;
+  graph_attn.cuda_graph = plan::CudaGraph::on;
+
+  prepare(dit.model, req4, eager_attn, 0, stream);
+  const Result r_eager = render(dit.model, req4, eager_attn, stream);
+  perf::state().reset();
+  prepare(dit.model, req4, graph_attn, 0, stream);
+  const Result r_graph = render(dit.model, req4, graph_attn, stream);
+  check::require(max_abs_diff(r_eager.video, r_graph.video) == 0.0 && max_abs_diff(r_eager.audio, r_graph.audio) == 0.0,
+                 "horizon_basis CUDA Graph must be bit-exact vs eager");
+  check::require(perf::state().cuda_graph.replays >= 3, "horizon_basis graph replayed");
+
+  const Request req6 = make_request(16, 1, 8, 8, 8, shifted_schedule(6, 12.f, 1.f, 0.6f));
+  perf::state().reset();
+  prepare(dit.model, req6, graph_attn, 0, stream);
+  const Result r6 = render(dit.model, req6, graph_attn, stream);
+  check::require(perf::state().cuda_graph.replays >= 5, "6-step switch reuses graph");
+  check::require(max_abs_diff(r_graph.video, r6.video) > 1e-5, "4-step vs 6-step outputs diverge");
+
+  const lora::Stack bad_stack =
+      lora::open(std::array{lora::File{bad_af, 1.f, lora::Apply::branch}}, lins, model::lora_policy());
+  check::require(!check::error_of([&] { attach_branches(dit.model, bad_stack, stream); }).empty(),
+                 "invalid branch AnyFlow2 throws before clearing");
+  check::require(dit.model.weights.head.kind == HeadKind::horizon_basis && !dit.model.weights.branch_factors.empty(),
+                 "failed branch attach preserves prior ready state");
+
+  const lora::Stack empty_stack = lora::open(std::span<const lora::File>{}, lins, model::lora_policy());
+  attach_branches(dit.model, empty_stack, stream);
+  check::require(dit.model.weights.head.kind == HeadKind::plain && dit.model.weights.branch_factors.empty(),
+                 "clearing branch LoRA restores HeadKind::plain");
+  std::printf("horizon_basis graph & hotswap ok\n");
 }
 
 }
@@ -638,9 +853,12 @@ int main() {
     const gpu::Facts facts = gpu::read(0);
     Stream stream;
     verify_precision_parity(facts, "int8", linear::Format::int8, linear::Path::base, stream.handle);
-    if (gpu::supported(linear::Format::int4, linear::Path::w4a8, facts))
-      verify_precision_parity(facts, "w4a8", linear::Format::int4, linear::Path::w4a8, stream.handle);
     verify_precision_parity(facts, "bf16", linear::Format::bf16, linear::Path::base, stream.handle);
     verify_qkv_chunk_and_gates(facts, stream.handle);
+    verify_graph_replay_and_pdl_telemetry(facts, stream.handle);
+    verify_swiglu_quant_toggle(facts, stream.handle);
+    verify_horizon_basis_graph_and_hotswap(facts, stream.handle);
+    if (gpu::supported(linear::Format::int4, linear::Path::w4a8, facts))
+      verify_precision_parity(facts, "w4a8", linear::Format::int4, linear::Path::w4a8, stream.handle);
   });
 }

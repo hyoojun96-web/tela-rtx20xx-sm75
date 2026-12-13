@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Builds the patched FFmpeg 5.1 that --ref-tokens codec decodes with (native/third_party/ffmpeg_gazer, LGPL-2.1+).
-# Usage: scripts/build_codec_gazer.sh <install-prefix>, then configure tela with -DH3_CODEC_GAZER_ROOT=<install-prefix>
+# Usage: scripts/build_codec_gazer.sh <install-prefix>, then configure tela with -DTELA_CODEC_GAZER_ROOT=<install-prefix>
 set -euo pipefail
 
 readonly URL="https://ffmpeg.org/releases/ffmpeg-5.1.tar.bz2"
@@ -21,10 +21,13 @@ echo "$SHA256  $BUILD/ffmpeg.tar.bz2" | sha256sum -c - > /dev/null
 tar -xjf "$BUILD/ffmpeg.tar.bz2" -C "$BUILD"
 cd "$BUILD/ffmpeg-5.1"
 patch -p1 < "$PATCH"
-./configure --prefix="$PREFIX" --enable-static --disable-shared --enable-pic --disable-asm --disable-x86asm \
+# FFmpeg 5.1 exports H.264 motion vectors only when a decoder of the mpegvideo family is built (CONFIG_MPEGVIDEODEC
+# gates ff_print_debug_info2 in libavcodec/h264dec.c), so the h263 decoder is enabled for that alone.
+./configure --prefix="$PREFIX" --enable-shared --disable-static --enable-pic --disable-asm --disable-x86asm \
   --disable-autodetect --disable-everything --disable-programs --disable-doc --disable-avdevice --disable-avfilter \
-  --disable-swscale --disable-swresample --disable-network --enable-decoder=h264 --enable-demuxer=mov \
-  --enable-protocol=file
+  --disable-swscale --disable-swresample --disable-network --enable-decoder=h264 --enable-decoder=h263 \
+  --enable-demuxer=mov --enable-protocol=file
+printf '\nSHFLAGS += -Wl,-z,origin -Wl,-rpath,\x27$$$$ORIGIN\x27\n' >> ffbuild/config.mak
 make -j"$(nproc)"
 make install
-echo "codec gazer installed in $PREFIX: configure tela with -DH3_CODEC_GAZER_ROOT=$PREFIX"
+echo "codec gazer installed in $PREFIX: configure tela with -DTELA_CODEC_GAZER_ROOT=$PREFIX"

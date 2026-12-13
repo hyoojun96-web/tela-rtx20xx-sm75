@@ -11,6 +11,8 @@
 #include <cstdio>
 #include <filesystem>
 #include <initializer_list>
+#include <memory>
+#include <optional>
 #include <span>
 #include <string>
 #include <string_view>
@@ -19,39 +21,55 @@
 #include <utility>
 #include <vector>
 
-namespace h3 {
+namespace tela {
 
 enum class Dtype : std::uint8_t { f32, f16, bf16, i8, u8, i32, i64, f64, f8_e4m3 };
 const char* dtype_name(Dtype dtype);
+inline bool is_float_dtype(Dtype dtype) noexcept {
+  return dtype == Dtype::bf16 || dtype == Dtype::f16 || dtype == Dtype::f32;
+}
+std::string format_shape(std::span<const std::int64_t> shape);
 
 struct TensorView {
   Dtype dtype;
   std::vector<std::int64_t> shape;
   const std::byte* data = nullptr;
   std::size_t bytes = 0;
+  std::uint16_t shard = 0;
 };
 
 class Safetensors {
  public:
-  explicit Safetensors(const std::filesystem::path& file);
+  explicit Safetensors(const std::filesystem::path& file, std::string_view key_prefix = {});
   ~Safetensors();
   Safetensors(const Safetensors&) = delete;
   Safetensors& operator=(const Safetensors&) = delete;
   Safetensors(Safetensors&& other) noexcept;
 
+  static std::optional<std::filesystem::path> try_resolve_checkpoint_path(const std::filesystem::path& path) noexcept;
+  static std::filesystem::path resolve_checkpoint_path(const std::filesystem::path& path);
+
   bool has(std::string_view name) const;
   const TensorView& at(std::string_view name) const;
-  const os::MappedFile& mapped() const noexcept { return map_; }
+  const os::MappedFile& mapped() const;
+  std::size_t shard_count() const noexcept { return maps_.size(); }
+  const os::MappedFile& shard(std::size_t index) const;
+  std::size_t total_bytes() const noexcept;
   ByteSource slice(const TensorView& v) const noexcept;
   ByteSource slice(const void* ptr, std::size_t bytes) const noexcept;
   const std::filesystem::path& path() const noexcept { return file_; }
+  std::filesystem::path config_dir() const { return file_.parent_path(); }
   const std::vector<std::string>& names() const { return names_; }
   const std::unordered_map<std::string, std::string>& metadata() const { return metadata_; }
   void advise_dontneed(const std::byte* data = nullptr, std::size_t bytes = 0) const noexcept;
+  void drop_pages(std::size_t trim_min_bytes = std::size_t(256) << 20) const noexcept;
 
  private:
+  void load_shard(const std::filesystem::path& shard_path, std::uint16_t shard_idx, std::string_view key_prefix);
+  void load_index(const std::filesystem::path& index_path, std::string_view key_prefix);
+
   std::filesystem::path file_;
-  os::MappedFile map_;
+  std::vector<std::unique_ptr<os::MappedFile>> maps_;
   std::vector<std::string> names_;
   std::unordered_map<std::string, TensorView> tensors_;
   std::unordered_map<std::string, std::string> metadata_;
@@ -73,6 +91,7 @@ inline const TensorView& expect_float(const Safetensors& file, std::string_view 
 void read_into(const Safetensors& file, std::string_view name, float* dst, std::size_t count);
 void read_into(const Safetensors& file, std::string_view name, __half* dst, std::size_t count);
 void read_into(const Safetensors& file, std::string_view name, __nv_bfloat16* dst, std::size_t count);
+double read_scalar_f64(const Safetensors& file, std::string_view name);
 
 template <class T>
 std::vector<T> read_as(const Safetensors& file, std::string_view name) {

@@ -1,22 +1,24 @@
 #pragma once
 
+#include "core/cast.cuh"
+
 #include <cstdint>
 #include <cstring>
 
 #if defined(__CUDACC__)
 #include <cuda_fp16.h>
-#define H3_NVFP4_HD __host__ __device__ __forceinline__
+#define TELA_NVFP4_HD __host__ __device__ __forceinline__
 #else
-#define H3_NVFP4_HD inline
+#define TELA_NVFP4_HD inline
 #endif
 
 #if defined(__CUDA_ARCH__)
-#define H3_NVFP4_UNROLL _Pragma("unroll")
+#define TELA_NVFP4_UNROLL _Pragma("unroll")
 #else
-#define H3_NVFP4_UNROLL
+#define TELA_NVFP4_UNROLL
 #endif
 
-namespace h3::linear::nvfp4 {
+namespace tela::linear::nvfp4 {
 
 inline constexpr int k_block_elems = 16;
 inline constexpr int k_mxfp8_block = 32;
@@ -39,33 +41,17 @@ constexpr const char* calib_cache_tag(int hadamard) {
   return hadamard == k_block_elems ? k_calib_cache_tag_h16 : k_calib_cache_tag_h0;
 }
 
-H3_NVFP4_HD float global_scale_from_amax(float amax) {
+TELA_NVFP4_HD float global_scale_from_amax(float amax) {
   if (!(amax > 0.0f)) return 1.0f;
   const float raw = amax / (k_e2m1_max * k_ue4m3_max);
   return raw > k_scale_min ? raw : k_scale_min;
 }
 
-H3_NVFP4_HD std::uint32_t float_to_bits(float x) {
-#if defined(__CUDA_ARCH__)
-  return __float_as_uint(x);
-#else
-  std::uint32_t u = 0;
-  std::memcpy(&u, &x, sizeof(u));
-  return u;
-#endif
-}
+TELA_NVFP4_HD std::uint32_t float_to_bits(float x) { return ::tela::f32_to_bits(x); }
 
-H3_NVFP4_HD float bits_to_float(std::uint32_t u) {
-#if defined(__CUDA_ARCH__)
-  return __uint_as_float(u);
-#else
-  float x = 0.0f;
-  std::memcpy(&x, &u, sizeof(x));
-  return x;
-#endif
-}
+TELA_NVFP4_HD float bits_to_float(std::uint32_t u) { return ::tela::bits_to_f32(u); }
 
-H3_NVFP4_HD float decode_e2m1(std::uint8_t code) {
+TELA_NVFP4_HD float decode_e2m1(std::uint8_t code) {
   const std::uint32_t sign = (static_cast<std::uint32_t>(code) & 0x8u) << 28;
   const std::uint32_t mag = static_cast<std::uint32_t>(code) & 0x7u;
   const std::uint32_t exp = mag >> 1;
@@ -75,7 +61,7 @@ H3_NVFP4_HD float decode_e2m1(std::uint8_t code) {
   return bits_to_float(sign | bits);
 }
 
-H3_NVFP4_HD std::uint8_t encode_e2m1(float x) {
+TELA_NVFP4_HD std::uint8_t encode_e2m1(float x) {
   const std::uint32_t bits = float_to_bits(x);
   const std::uint8_t sign = static_cast<std::uint8_t>((bits >> 28) & 0x8u);
   const float a = bits_to_float(bits & 0x7fffffffu);
@@ -91,30 +77,17 @@ H3_NVFP4_HD std::uint8_t encode_e2m1(float x) {
   return static_cast<std::uint8_t>(sign | mag);
 }
 
-H3_NVFP4_HD std::uint8_t pack_e2m1_pair(std::uint8_t lo, std::uint8_t hi) {
+TELA_NVFP4_HD std::uint8_t pack_e2m1_pair(std::uint8_t lo, std::uint8_t hi) {
   return static_cast<std::uint8_t>((lo & 0xFu) | ((hi & 0xFu) << 4));
 }
 
-H3_NVFP4_HD std::uint8_t unpack_e2m1_lo(std::uint8_t byte) { return static_cast<std::uint8_t>(byte & 0xFu); }
+TELA_NVFP4_HD std::uint8_t unpack_e2m1_lo(std::uint8_t byte) { return static_cast<std::uint8_t>(byte & 0xFu); }
 
-H3_NVFP4_HD std::uint8_t unpack_e2m1_hi(std::uint8_t byte) { return static_cast<std::uint8_t>((byte >> 4) & 0xFu); }
+TELA_NVFP4_HD std::uint8_t unpack_e2m1_hi(std::uint8_t byte) { return static_cast<std::uint8_t>((byte >> 4) & 0xFu); }
 
-H3_NVFP4_HD float decode_ue4m3(std::uint8_t code) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 890
-  std::uint32_t h2;
-  asm("cvt.rn.f16x2.e4m3x2 %0, %1;" : "=r"(h2) : "h"(static_cast<std::uint16_t>(code & 0x7Fu)));
-  return __low2float(*reinterpret_cast<const __half2*>(&h2));
-#else
-  const std::uint8_t c = static_cast<std::uint8_t>(code & 0x7Fu);
-  if (c == 0x7Fu) return bits_to_float(0x7fc00000u);
-  const std::uint32_t exp = (c >> 3) & 0xFu;
-  const std::uint32_t mant = c & 0x7u;
-  if (exp == 0u) return static_cast<float>(mant) * (1.0f / 512.0f);
-  return bits_to_float(((exp + 120u) << 23) | (mant << 20));
-#endif
-}
+TELA_NVFP4_HD float decode_ue4m3(std::uint8_t code) { return tela::decode_ue4m3(code); }
 
-H3_NVFP4_HD std::uint8_t encode_ue4m3(float x) {
+TELA_NVFP4_HD std::uint8_t encode_ue4m3(float x) {
   if (!(x > 0.0f)) return 0u;
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 890
   std::uint16_t out;
@@ -141,19 +114,16 @@ H3_NVFP4_HD std::uint8_t encode_ue4m3(float x) {
 #endif
 }
 
-H3_NVFP4_HD float decode_e4m3(std::uint8_t code) {
-  const float mag = decode_ue4m3(static_cast<std::uint8_t>(code & 0x7Fu));
-  return (code & 0x80u) ? -mag : mag;
-}
+TELA_NVFP4_HD float decode_e4m3(std::uint8_t code) { return tela::decode_e4m3(code); }
 
-H3_NVFP4_HD std::uint8_t encode_e4m3(float x) {
+TELA_NVFP4_HD std::uint8_t encode_e4m3(float x) {
   const std::uint32_t bits = float_to_bits(x);
   const std::uint8_t sign = static_cast<std::uint8_t>((bits >> 24) & 0x80u);
   const float a = bits_to_float(bits & 0x7FFFFFFFu);
   return static_cast<std::uint8_t>(sign | encode_ue4m3(a));
 }
 
-H3_NVFP4_HD std::uint8_t encode_ue8m0_ceil(float x) {
+TELA_NVFP4_HD std::uint8_t encode_ue8m0_ceil(float x) {
   if (!(x > 0.0f)) return 127u;
   const std::uint32_t bits = float_to_bits(x);
   const std::uint32_t exp = (bits >> 23) & 0xFFu;
@@ -163,47 +133,47 @@ H3_NVFP4_HD std::uint8_t encode_ue8m0_ceil(float x) {
   return static_cast<std::uint8_t>(e > 254u ? 254u : e);
 }
 
-H3_NVFP4_HD float decode_ue8m0(std::uint8_t e) {
+TELA_NVFP4_HD float decode_ue8m0(std::uint8_t e) {
   if (e == 255u) return bits_to_float(0x7fc00000u);
   if (e == 0u) return bits_to_float(0x00400000u);
   return bits_to_float(static_cast<std::uint32_t>(e) << 23);
 }
 
-H3_NVFP4_HD std::uint32_t pack_sf4(std::uint8_t s0, std::uint8_t s1, std::uint8_t s2, std::uint8_t s3) {
+TELA_NVFP4_HD std::uint32_t pack_sf4(std::uint8_t s0, std::uint8_t s1, std::uint8_t s2, std::uint8_t s3) {
   return static_cast<std::uint32_t>(s0) | (static_cast<std::uint32_t>(s1) << 8) |
          (static_cast<std::uint32_t>(s2) << 16) | (static_cast<std::uint32_t>(s3) << 24);
 }
 
 // SM120 m16n8k64 scale_vec::4X (tidA=0, tidB=0): A row = (lane>>2) + (lane&1)*8, B row = lane>>2.
-H3_NVFP4_HD int sf_a_row(int lane) { return (lane >> 2) + (lane & 1) * 8; }
-H3_NVFP4_HD int sf_b_row(int lane) { return lane >> 2; }
+TELA_NVFP4_HD int sf_a_row(int lane) { return (lane >> 2) + (lane & 1) * 8; }
+TELA_NVFP4_HD int sf_b_row(int lane) { return lane >> 2; }
 
-H3_NVFP4_HD void hadamard16(float (&v)[16]) {
-  H3_NVFP4_UNROLL
+TELA_NVFP4_HD void hadamard16(float (&v)[16]) {
+  TELA_NVFP4_UNROLL
   for (int i = 0; i < 16; i += 2) {
     const float a = v[i], b = v[i + 1];
     v[i] = a + b;
     v[i + 1] = a - b;
   }
-  H3_NVFP4_UNROLL
+  TELA_NVFP4_UNROLL
   for (int i = 0; i < 16; i += 4) {
-    H3_NVFP4_UNROLL
+    TELA_NVFP4_UNROLL
     for (int j = 0; j < 2; ++j) {
       const float a = v[i + j], b = v[i + j + 2];
       v[i + j] = a + b;
       v[i + j + 2] = a - b;
     }
   }
-  H3_NVFP4_UNROLL
+  TELA_NVFP4_UNROLL
   for (int i = 0; i < 16; i += 8) {
-    H3_NVFP4_UNROLL
+    TELA_NVFP4_UNROLL
     for (int j = 0; j < 4; ++j) {
       const float a = v[i + j], b = v[i + j + 4];
       v[i + j] = a + b;
       v[i + j + 4] = a - b;
     }
   }
-  H3_NVFP4_UNROLL
+  TELA_NVFP4_UNROLL
   for (int j = 0; j < 8; ++j) {
     const float a = v[j], b = v[j + 8];
     v[j] = (a + b) * 0.25f;
@@ -211,7 +181,85 @@ H3_NVFP4_HD void hadamard16(float (&v)[16]) {
   }
 }
 
-H3_NVFP4_HD std::uint8_t choose_sf_4over6(const float (&v)[16], float blk_max, float s2) {
+#if defined(__CUDA_ARCH_FEAT_SM120_ALL) || \
+    (defined(__CUDA_ARCH_FAMILY_SPECIFIC__) && __CUDA_ARCH_FAMILY_SPECIFIC__ >= 1200)
+#define TELA_NVFP4_SM120A 1
+#else
+#define TELA_NVFP4_SM120A 0
+#endif
+
+#if TELA_NVFP4_SM120A
+TELA_NVFP4_HD std::uint32_t pack_e2m1x8_sm120(float v0, float v1, float v2, float v3, float v4, float v5, float v6,
+                                            float v7) {
+  std::uint32_t out;
+  asm volatile(
+      "{\n"
+      ".reg .b8 b0, b1, b2, b3;\n"
+      "cvt.rn.satfinite.e2m1x2.f32 b0, %2, %1;\n"
+      "cvt.rn.satfinite.e2m1x2.f32 b1, %4, %3;\n"
+      "cvt.rn.satfinite.e2m1x2.f32 b2, %6, %5;\n"
+      "cvt.rn.satfinite.e2m1x2.f32 b3, %8, %7;\n"
+      "mov.b32 %0, {b0, b1, b2, b3};\n"
+      "}\n"
+      : "=r"(out)
+      : "f"(v0), "f"(v1), "f"(v2), "f"(v3), "f"(v4), "f"(v5), "f"(v6), "f"(v7));
+  return out;
+}
+
+TELA_NVFP4_HD void decode_e2m1x8_f32_sm120(std::uint32_t w, float (&out)[8]) {
+  std::uint32_t h0, h1, h2, h3;
+  asm volatile(
+      "{\n"
+      ".reg .b8 b0, b1, b2, b3;\n"
+      "mov.b32 {b0, b1, b2, b3}, %4;\n"
+      "cvt.rn.f16x2.e2m1x2 %0, b0;\n"
+      "cvt.rn.f16x2.e2m1x2 %1, b1;\n"
+      "cvt.rn.f16x2.e2m1x2 %2, b2;\n"
+      "cvt.rn.f16x2.e2m1x2 %3, b3;\n"
+      "}\n"
+      : "=r"(h0), "=r"(h1), "=r"(h2), "=r"(h3)
+      : "r"(w));
+  __half2 p0, p1, p2, p3;
+  std::memcpy(&p0, &h0, sizeof(p0));
+  std::memcpy(&p1, &h1, sizeof(p1));
+  std::memcpy(&p2, &h2, sizeof(p2));
+  std::memcpy(&p3, &h3, sizeof(p3));
+  const float2 f0 = __half22float2(p0), f1 = __half22float2(p1), f2 = __half22float2(p2), f3 = __half22float2(p3);
+  out[0] = f0.x; out[1] = f0.y; out[2] = f1.x; out[3] = f1.y;
+  out[4] = f2.x; out[5] = f2.y; out[6] = f3.x; out[7] = f3.y;
+}
+
+TELA_NVFP4_HD std::uint32_t pack_and_decode_e2m1x8_sm120(float v0, float v1, float v2, float v3, float v4, float v5,
+                                                       float v6, float v7, float (&out)[8]) {
+  std::uint32_t packed, h0, h1, h2, h3;
+  asm volatile(
+      "{\n"
+      ".reg .b8 b0, b1, b2, b3;\n"
+      "cvt.rn.satfinite.e2m1x2.f32 b0, %6, %5;\n"
+      "cvt.rn.satfinite.e2m1x2.f32 b1, %8, %7;\n"
+      "cvt.rn.satfinite.e2m1x2.f32 b2, %10, %9;\n"
+      "cvt.rn.satfinite.e2m1x2.f32 b3, %12, %11;\n"
+      "mov.b32 %0, {b0, b1, b2, b3};\n"
+      "cvt.rn.f16x2.e2m1x2 %1, b0;\n"
+      "cvt.rn.f16x2.e2m1x2 %2, b1;\n"
+      "cvt.rn.f16x2.e2m1x2 %3, b2;\n"
+      "cvt.rn.f16x2.e2m1x2 %4, b3;\n"
+      "}\n"
+      : "=r"(packed), "=r"(h0), "=r"(h1), "=r"(h2), "=r"(h3)
+      : "f"(v0), "f"(v1), "f"(v2), "f"(v3), "f"(v4), "f"(v5), "f"(v6), "f"(v7));
+  __half2 p0, p1, p2, p3;
+  std::memcpy(&p0, &h0, sizeof(p0));
+  std::memcpy(&p1, &h1, sizeof(p1));
+  std::memcpy(&p2, &h2, sizeof(p2));
+  std::memcpy(&p3, &h3, sizeof(p3));
+  const float2 f0 = __half22float2(p0), f1 = __half22float2(p1), f2 = __half22float2(p2), f3 = __half22float2(p3);
+  out[0] = f0.x; out[1] = f0.y; out[2] = f1.x; out[3] = f1.y;
+  out[4] = f2.x; out[5] = f2.y; out[6] = f3.x; out[7] = f3.y;
+  return packed;
+}
+#endif
+
+TELA_NVFP4_HD std::uint8_t choose_sf_4over6(const float (&v)[16], float blk_max, float s2) {
   const std::uint8_t sf6 = encode_ue4m3(blk_max / (k_e2m1_max * s2));
   const std::uint8_t sf4 = encode_ue4m3(blk_max / (4.0f * s2));
   if (sf4 == sf6) return sf6;
@@ -219,27 +267,58 @@ H3_NVFP4_HD std::uint8_t choose_sf_4over6(const float (&v)[16], float blk_max, f
     const float eff = decode_ue4m3(sf) * s2;
     const float inv = eff > 0.0f ? (1.0f / eff) : 0.0f;
     float mse = 0.0f;
-    H3_NVFP4_UNROLL
+#if TELA_NVFP4_SM120A
+    const std::uint32_t w0 = pack_e2m1x8_sm120(v[0] * inv, v[1] * inv, v[2] * inv, v[3] * inv,
+                                               v[4] * inv, v[5] * inv, v[6] * inv, v[7] * inv);
+    const std::uint32_t w1 = pack_e2m1x8_sm120(v[8] * inv, v[9] * inv, v[10] * inv, v[11] * inv,
+                                               v[12] * inv, v[13] * inv, v[14] * inv, v[15] * inv);
+    float q0[8], q1[8];
+    decode_e2m1x8_f32_sm120(w0, q0);
+    decode_e2m1x8_f32_sm120(w1, q1);
+    TELA_NVFP4_UNROLL
+    for (int j = 0; j < 8; ++j) {
+      const float d0 = fmaf(q0[j], eff, -v[j]);
+      const float d1 = fmaf(q1[j], eff, -v[8 + j]);
+      mse = fmaf(d0, d0, fmaf(d1, d1, mse));
+    }
+#else
+    TELA_NVFP4_UNROLL
     for (int j = 0; j < k_block_elems; ++j) {
       const float d = decode_e2m1(encode_e2m1(v[j] * inv)) * eff - v[j];
       mse += d * d;
     }
+#endif
     return mse;
   };
   return (block_mse(sf4) < block_mse(sf6)) ? sf4 : sf6;
 }
 
-H3_NVFP4_HD std::uint8_t choose_sf_weighted(const float (&v)[16], const float (&a_sq)[16], float blk_max, float s2) {
-  constexpr float k_divs[4] = {6.0f, 5.0f, 4.0f, 3.5f};
+TELA_NVFP4_HD std::uint8_t choose_sf_weighted(const float (&v)[16], const float (&a_sq)[16], float blk_max, float s2) {
   auto eval_sf = [&](std::uint8_t sf) {
     const float eff = decode_ue4m3(sf) * s2;
     const float inv = eff > 0.0f ? (1.0f / eff) : 0.0f;
     float err = 0.0f;
-    H3_NVFP4_UNROLL
+#if TELA_NVFP4_SM120A
+    const std::uint32_t w0 = pack_e2m1x8_sm120(v[0] * inv, v[1] * inv, v[2] * inv, v[3] * inv,
+                                               v[4] * inv, v[5] * inv, v[6] * inv, v[7] * inv);
+    const std::uint32_t w1 = pack_e2m1x8_sm120(v[8] * inv, v[9] * inv, v[10] * inv, v[11] * inv,
+                                               v[12] * inv, v[13] * inv, v[14] * inv, v[15] * inv);
+    float q0[8], q1[8];
+    decode_e2m1x8_f32_sm120(w0, q0);
+    decode_e2m1x8_f32_sm120(w1, q1);
+    TELA_NVFP4_UNROLL
+    for (int j = 0; j < 8; ++j) {
+      const float d0 = fmaf(q0[j], eff, -v[j]);
+      const float d1 = fmaf(q1[j], eff, -v[8 + j]);
+      err = fmaf(a_sq[j], d0 * d0, fmaf(a_sq[8 + j], d1 * d1, err));
+    }
+#else
+    TELA_NVFP4_UNROLL
     for (int j = 0; j < k_block_elems; ++j) {
       const float d = decode_e2m1(encode_e2m1(v[j] * inv)) * eff - v[j];
       err += a_sq[j] * d * d;
     }
+#endif
     return err;
   };
   std::uint8_t best_sf = encode_ue4m3(blk_max / (k_e2m1_max * s2));
@@ -247,28 +326,35 @@ H3_NVFP4_HD std::uint8_t choose_sf_weighted(const float (&v)[16], const float (&
   std::uint64_t seen_lo = 0ull, seen_hi = 0ull;
   auto try_cand = [&](std::uint8_t sf) {
     const std::uint64_t bit = 1ull << (sf & 63u);
-    std::uint64_t& word = (sf < 64u) ? seen_lo : seen_hi;
-    if ((word & bit) != 0ull) return;
-    word |= bit;
+    if (sf < 64u) {
+      if ((seen_lo & bit) != 0ull) return;
+      seen_lo |= bit;
+    } else {
+      if ((seen_hi & bit) != 0ull) return;
+      seen_hi |= bit;
+    }
     const float err = eval_sf(sf);
     if (err < best_err) {
       best_err = err;
       best_sf = sf;
     }
   };
-  H3_NVFP4_UNROLL
-  for (int c = 0; c < 4; ++c) try_cand(encode_ue4m3(blk_max / (k_divs[c] * s2)));
+  try_cand(encode_ue4m3(blk_max / (6.0f * s2)));
+  try_cand(encode_ue4m3(blk_max / (5.0f * s2)));
+  try_cand(encode_ue4m3(blk_max / (4.0f * s2)));
+  try_cand(encode_ue4m3(blk_max / (3.5f * s2)));
   const std::uint8_t center = best_sf;
   if (center > 0u) try_cand(static_cast<std::uint8_t>(center - 1u));
   if (center < 0x7Eu) try_cand(static_cast<std::uint8_t>(center + 1u));
   return best_sf;
 }
 
-H3_NVFP4_HD int scale_row_stride(int rows) { return (rows + 3) & ~3; }
-H3_NVFP4_HD int mxfp8_scale_stride(int rows) { return (rows + 7) & ~7; }
-H3_NVFP4_HD int scale_k64_count(int cols) { return (cols + k_mma_k - 1) / k_mma_k; }
+TELA_NVFP4_HD int scale_row_stride(int rows) { return (rows + 3) & ~3; }
+TELA_NVFP4_HD int mxfp8_scale_stride(int rows) { return (rows + 7) & ~7; }
+TELA_NVFP4_HD int scale_k64_count(int cols) { return (cols + k_mma_k - 1) / k_mma_k; }
 
 }
 
-#undef H3_NVFP4_HD
-#undef H3_NVFP4_UNROLL
+#undef TELA_NVFP4_HD
+#undef TELA_NVFP4_UNROLL
+#undef TELA_NVFP4_SM120A

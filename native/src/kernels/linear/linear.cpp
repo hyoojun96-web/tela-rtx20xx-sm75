@@ -1,12 +1,13 @@
 #include "kernels/linear/linear.h"
 
 #include "core/math.h"
+#include "kernels/linear/blas.h"
 #include "kernels/linear/nvfp4_format.h"
 #include "kernels/linear/nvfp4_internal.h"
 
 #include <stdexcept>
 
-namespace h3::linear {
+namespace tela::linear {
 namespace {
 
 [[noreturn]] inline void unreachable() {
@@ -40,6 +41,30 @@ std::size_t weight_bytes(Format format, int rows, int cols) {
     case Format::nvfp4: return nvfp4::weight_bytes(rows, cols);
   }
   unreachable();
+}
+
+Weight slice_rows(const Weight& w, Format format, int row_begin, int count) {
+  if (row_begin < 0 || count <= 0 || row_begin + count > w.rows || (row_begin % 128) != 0 || (count % 128) != 0)
+    throw std::invalid_argument("linear::slice_rows: invalid row slice");
+  Weight out = w;
+  out.rows = count;
+  if (w.bias) out.bias = w.bias + row_begin;
+  if (w.codes) {
+    const std::size_t row_bytes = format == Format::bf16 ? std::size_t(w.cols) * 2
+                                  : format == Format::int8 ? std::size_t(w.cols)
+                                                           : std::size_t(w.cols / 2);
+    out.codes = static_cast<std::byte*>(w.codes) + std::size_t(row_begin) * row_bytes;
+  }
+  if (format == Format::int8) {
+    if (w.scale) out.scale = w.scale + row_begin;
+  } else if (format == Format::int4 || format == Format::nvfp4) {
+    if (format == Format::int4 && w.w_scale) out.w_scale = w.w_scale + row_begin;
+    if (format == Format::nvfp4 && w.block_scale)
+      out.block_scale = w.block_scale + std::size_t(row_begin) * sizeof(std::uint32_t);
+    if (w.lora_up && w.rank > 0) out.lora_up = w.lora_up + std::size_t(row_begin) * w.rank;
+    out.scale_stride = w.scale_stride > 0 ? w.scale_stride : w.rows;
+  }
+  return out;
 }
 
 std::size_t coded_bytes(Format format, Input input, int rows, int cols, Path path) {
@@ -118,6 +143,33 @@ void multiply_swiglu(Format format, Path path, const Coded& x, const Weight& w, 
     case Kind::w4a8: return w4a8::multiply_swiglu(x, w, y, stream);
     case Kind::nvfp4: return nvfp4::multiply_swiglu(x, w, y, stream, path);
   }
+}
+
+const char* swiglu_quant_gate_tag(SwiGLUQuantGate gate) {
+  switch (gate) {
+    case SwiGLUQuantGate::ready: return "ready";
+    case SwiGLUQuantGate::old_arch: return "cc<80";
+    case SwiGLUQuantGate::small_smem: return "small_smem";
+    case SwiGLUQuantGate::unsupported_format: return "format";
+    case SwiGLUQuantGate::unknown: return "unknown";
+  }
+  unreachable();
+}
+
+SwiGLUQuantGate swiglu_quant_gate(Format format, Path path, int group_size) {
+  const Kind kind = kind_of(format, path);
+  if (kind == Kind::bf16 || kind == Kind::nvfp4) return SwiGLUQuantGate::unsupported_format;
+  int dev = 0;
+  if (cudaGetDevice(&dev) != cudaSuccess) {
+    (void)cudaGetLastError();
+    return SwiGLUQuantGate::unknown;
+  }
+  if (kind == Kind::int8) return device_sm(dev) >= 80 ? SwiGLUQuantGate::ready : SwiGLUQuantGate::old_arch;
+  const int need = kind == Kind::w4a8
+                       ? int(w4a8::k_swiglu_quant_smem_bytes)
+                       : int(group_size == 128 ? int4::k_swiglu_quant128_smem_bytes
+                                               : int4::k_swiglu_quant256_smem_bytes);
+  return device_smem_optin_bytes(dev) >= need ? SwiGLUQuantGate::ready : SwiGLUQuantGate::small_smem;
 }
 
 void quantize_weight(Format format, const float* w, std::optional<std::uint64_t> seed, const Weight& out, cudaStream_t stream) {

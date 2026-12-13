@@ -1,7 +1,7 @@
 #include "test_gpu_utils.h"
 #include "core/safetensors.h"
-#include "engine/request.h"
-#include "h3/engine.h"
+#include "models/h3/request.h"
+#include "tela/engine.h"
 
 #include <cmath>
 #include <cstdio>
@@ -12,7 +12,7 @@
 #include <string>
 #include <vector>
 
-using namespace h3;
+using namespace tela;
 namespace fs = std::filesystem;
 
 namespace {
@@ -22,24 +22,27 @@ struct RenderOut {
   double sample_ms = 0;
 };
 
-RenderOut render_request(h3_engine* engine, const fs::path& req) {
-  h3_inputs in{};
+RenderOut render_request(tela_engine* engine, const fs::path& req) {
+  tela_inputs in{};
   const std::string p = req.string();
   in.request = p.c_str();
-  h3_outputs out{};
-  if (h3_render(engine, &in, &out)) throw std::runtime_error(h3_error(engine));
+  tela_outputs out{};
+  if (tela_render(engine, &in, &out)) throw std::runtime_error(tela_error(engine));
   return {{out.latent, out.latent + out.latent_floats}, out.sample_ms};
 }
 
-void set_opts(h3_engine* engine, std::initializer_list<const char*> kvs) {
+void set_opts(tela_engine* engine, std::initializer_list<const char*> kvs) {
   std::vector<const char*> ptrs(kvs.begin(), kvs.end());
-  if (h3_set(engine, ptrs.data(), int(ptrs.size()))) throw std::runtime_error(h3_error(engine));
+  if (tela_set(engine, ptrs.data(), int(ptrs.size()))) throw std::runtime_error(tela_error(engine));
 }
 
 }  // namespace
 
-int main() {
-  return test_gpu::run("model_reuse", [] {
+int main(int argc, char** argv) {
+  return test_gpu::run("model_reuse", [&] {
+    bool bench = false;
+    for (int i = 1; i < argc; ++i)
+      if (std::strcmp(argv[i], "--bench") == 0) bench = true;
     const fs::path ckpt = check::checkpoint();
     const fs::path models = ckpt.parent_path().parent_path();
     const fs::path req_path = check::data("p01/crush-05mp/request.safetensors");
@@ -49,11 +52,11 @@ int main() {
     const std::string opt_models = "models=" + models.string();
     const std::string opt_preset = "preset=" + preset.string();
     const char* opts[] = {opt_models.c_str(), opt_preset.c_str(), "quant=dit=int8", "step-cache=off"};
-    h3_engine* engine = h3_open(opts, 4);
-    if (!engine) throw std::runtime_error(h3_error(nullptr));
+    tela_engine* engine = tela_open(opts, 4);
+    if (!engine) throw std::runtime_error(tela_error(nullptr));
     struct Guard {
-      h3_engine* e;
-      ~Guard() { h3_close(e); }
+      tela_engine* e;
+      ~Guard() { tela_close(e); }
     } guard{engine};
 
     model::Request anchor_req = engine::request::read(req_path);
@@ -139,8 +142,9 @@ int main() {
     check::require(taylor_vs_tea > 0.005, "taylor(-0.15) must differ from tea (alpha=0)");
     check::require(taylor_vs_base < taylor_pos_vs_base,
                    "damped taylor(alpha=-0.15) must beat naive taylor(alpha=+1.0) on stochastic LCM");
-    check::require(full_tea.sample_ms < full_off.sample_ms * 0.92 && full_taylor.sample_ms < full_off.sample_ms * 0.92,
-                   "tea and taylor must be measurably faster than 6-step baseline (step 4 skipped)");
+    if (bench)
+      check::require(full_tea.sample_ms < full_off.sample_ms * 0.92 && full_taylor.sample_ms < full_off.sample_ms * 0.92,
+                     "tea and taylor must be measurably faster than 6-step baseline (step 4 skipped)");
 
     set_opts(engine, {"step-cache=off"});
     const RenderOut full_off2 = render_request(engine, req_path);

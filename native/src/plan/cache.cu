@@ -14,10 +14,10 @@
 #include <string>
 #include <type_traits>
 
-namespace h3::plan {
+namespace tela::plan {
 namespace {
 
-constexpr double k_max_host_pin_fraction = 0.35;
+constexpr double k_max_host_pin_fraction = 0.30;
 
 std::size_t raw_kv_bytes(int reusable_rows, int heads, int head_dim) {
   return std::size_t(reusable_rows) * std::size_t(heads) *
@@ -47,34 +47,23 @@ __global__ void forecast_x0_kernel(const float* prev, const float* prev2, float*
   if (i < count) out[i] = float(w1 * double(prev[i]) + w2 * double(prev2[i]));
 }
 
-struct PddWeights {
-  float w[64];
-  int count;
-};
-
-template <class T>
-__global__ void blend_pdd_kernel(const T* bank, std::size_t stride, int start, PddWeights pw, T* out) {
-  const std::size_t i = std::size_t(blockIdx.x) * blockDim.x + threadIdx.x;
-  if (i >= stride) return;
-  float acc = 0.f;
-  for (int k = 0; k < pw.count; ++k) {
-    const T v = bank[std::size_t(start + k) * stride + i];
-    acc += pw.w[k] * (std::is_same_v<T, __nv_bfloat16> ? __bfloat162float(v) : float(v));
-  }
-  if constexpr (std::is_same_v<T, __nv_bfloat16>) out[i] = __float2bfloat16_rn(acc);
-  else out[i] = acc;
-}
-
 }
 
 std::size_t host_pin_budget_bytes(std::size_t current_owned_bytes) noexcept {
-  const os::HostMemInfo mem = os::host_mem_info();
-  if (mem.total_bytes == 0) return std::numeric_limits<std::size_t>::max();
-  const std::size_t avail = mem.effective_available_bytes();
-  constexpr std::size_t k_min_headroom_bytes = std::size_t(2) << 30;
-  const std::size_t pool = avail + current_owned_bytes;
-  if (pool <= k_min_headroom_bytes) return 0;
-  return std::min(pool - k_min_headroom_bytes, std::size_t(double(pool) * k_max_host_pin_fraction));
+  const os::HostBudget b = os::probe_host_budget(true);
+  if (b.total_bytes == 0) return std::numeric_limits<std::size_t>::max();
+  const std::size_t reserve = os::host_reserve_bytes(b.total_bytes);
+  const std::size_t pool =
+      b.avail_bytes > (std::numeric_limits<std::size_t>::max() - current_owned_bytes)
+          ? std::numeric_limits<std::size_t>::max()
+          : (b.avail_bytes + current_owned_bytes);
+  if (pool <= reserve) return 0;
+  const std::size_t raw = std::min(pool - reserve, std::size_t(double(pool) * k_max_host_pin_fraction));
+  const std::size_t pin_rem =
+      b.pin_free_bytes > (std::numeric_limits<std::size_t>::max() - current_owned_bytes)
+          ? std::numeric_limits<std::size_t>::max()
+          : (b.pin_free_bytes + current_owned_bytes);
+  return std::min(raw, pin_rem);
 }
 
 void rel_l1_accum_gpu(const float* curr, const float* prev, std::size_t count, double* out_pair, cudaStream_t stream) {
@@ -87,19 +76,6 @@ void rel_l1_accum_gpu(const float* curr, const float* prev, std::size_t count, d
 void forecast_x0_gpu(const float* prev, const float* prev2, float* out, std::size_t count, float alpha, cudaStream_t stream) {
   if (count == 0) return;
   forecast_x0_kernel<<<blocks_for(count, 256), 256, 0, stream>>>(prev, prev2, out, count, 1.0 + double(alpha), -double(alpha));
-  CUDA_CHECK(cudaGetLastError());
-}
-
-void blend_pdd_head_gpu(const __nv_bfloat16* head_bank, const float* bias_bank, std::size_t one_w, std::size_t one_b,
-                        int start, int count, const float* host_weights, __nv_bfloat16* out_w, float* out_b,
-                        cudaStream_t stream) {
-  if (count <= 0 || count > 64) throw std::runtime_error("blend_pdd_head_gpu: span count out of range [1, 64]");
-  PddWeights pw{};
-  pw.count = count;
-  for (int k = 0; k < count; ++k) pw.w[k] = host_weights[k];
-  blend_pdd_kernel<<<blocks_for(one_w, 256), 256, 0, stream>>>(head_bank, one_w, start, pw, out_w);
-  CUDA_CHECK(cudaGetLastError());
-  blend_pdd_kernel<<<blocks_for(one_b, 256), 256, 0, stream>>>(bias_bank, one_b, start, pw, out_b);
   CUDA_CHECK(cudaGetLastError());
 }
 
@@ -290,6 +266,15 @@ void ReblockCache::wait_d2h(cudaStream_t compute) {
     d2h_done_.wait_on(compute);
     d2h_pending_ = false;
   }
+}
+
+void ReblockCache::invalidate(cudaStream_t compute) {
+  wait_d2h(compute);
+  if (prefetched_block_ >= 0) {
+    done_.wait_on(compute);
+    prefetched_block_ = -1;
+  }
+  std::fill(cached_step_.begin(), cached_step_.end(), -1);
 }
 
 bool ReblockCache::can_reuse(int block, int step, int sparse, int heads) const {

@@ -11,15 +11,12 @@
 #include <memory>
 #include <vector>
 
-namespace h3::plan {
+namespace tela::plan {
 
 std::size_t host_pin_budget_bytes(std::size_t current_owned_bytes) noexcept;
 void rel_l1_accum_gpu(const float* curr, const float* prev, std::size_t count, double* out_pair, cudaStream_t stream);
 void forecast_x0_gpu(const float* prev, const float* prev2, float* out, std::size_t count, float alpha,
                      cudaStream_t stream);
-void blend_pdd_head_gpu(const __nv_bfloat16* head_bank, const float* bias_bank, std::size_t one_w, std::size_t one_b,
-                        int start, int count, const float* host_weights, __nv_bfloat16* out_w, float* out_b,
-                        cudaStream_t stream);
 
 class ReuseCache {
  public:
@@ -81,9 +78,11 @@ class ReblockCache {
 
   void prepare(int blocks, int sparse, int heads, bool use_stage = true);
   void wait_d2h(cudaStream_t compute);
+  void invalidate(cudaStream_t compute);
   bool can_reuse(int block, int step, int sparse, int heads) const;
   void store_async(int block, int step, const std::int32_t* dev_perm, cudaStream_t compute);
   void load_async(int block, int step, std::int32_t* dev_perm, cudaStream_t compute);
+  std::size_t host_bytes() const noexcept { return pinned_ ? pinned_->size() : 0; }
   void sync() const;
   void release() noexcept;
 

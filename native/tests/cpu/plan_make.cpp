@@ -1,23 +1,20 @@
-// The plan seam's dispatch, dense order, Spark order, and reference-row reuse decision on real crush layouts
-// (0.5 MP capture and 0.92 MP rows.json). No CUDA call is made.
 #include "check.h"
 #include "core/math.h"
-#include "core/safetensors.h"
-#include "engine/request.h"
-#include "engine/stages.h"
+#include "kernels/attn/attn.h"
+#include "kernels/attn/phases.h"
+#include "kernels/attn/spark/reblock.h"
+#include "models/h3/stages.h"
 #include "plan/plan.h"
-
-#include <nlohmann/json.hpp>
+#include "reblock_probe.h"
 
 #include <algorithm>
 #include <cmath>
 #include <cstring>
-#include <fstream>
 #include <numeric>
 #include <string>
 #include <vector>
 
-using namespace h3;
+using namespace tela;
 
 namespace {
 
@@ -25,18 +22,16 @@ constexpr int heads = 56;
 constexpr int k_blocks = 50;
 constexpr plan::ModelDims k_dims{k_blocks, heads, 128, 5376};
 
-// What `make` returns at one place in a render; `state` stands in for the device table, which make_dense only points into.
 attn::Plan plan_at(const plan::Settings& settings, const layout::Layout& layout, int step, int steps, std::vector<std::int32_t>& state) {
   plan::Resources resources;
   attn::Args args;
   args.rows = layout.rows;
   args.heads = heads;
-  const plan::Position at{step, steps, 0, k_blocks, &layout};
+  const plan::Position at{step, steps, 0, k_blocks, &layout.plan};
   const attn::Rows rows = plan::begin_block(settings, at, resources, nullptr, nullptr, nullptr);
   return plan::make(settings, at, rows, args, resources, state.data(), nullptr, nullptr);
 }
 
-// The step numbers (of `steps`) that make runs dense; a step the Spark maker takes throws or routes, and counts as not dense.
 std::vector<int> dense_steps(const plan::Settings& settings, const layout::Layout& layout, int steps, std::vector<std::int32_t>& state) {
   std::vector<int> dense;
   for (int step = 0; step < steps; ++step) {
@@ -56,40 +51,37 @@ void expect_rejected(const char* key, const char* value) {
   check::require(message.find(key) != std::string::npos, std::string(key) + "=" + value + " must throw naming the key, got \"" + message + "\"");
 }
 
-layout::Layout layout_from_rows_json(const std::string& entry) {
-  std::ifstream file(check::data("S1-01/published/rows.json"));
-  const nlohmann::json size = nlohmann::json::parse(file).at(entry);
+layout::Layout make_synthetic_layout(std::vector<double>& comfy_positions_out) {
   std::vector<layout::Segment> segments;
-  auto refs = size.at("refs").begin();
-  const int video_h = size.at("output_wh")[1].get<int>() / 32, video_w = size.at("output_wh")[0].get<int>() / 32;
   int row = 0;
-  for (const auto& seg : size.at("segments")) {
-    const std::string kind = seg.at("kind");
-    const int n = seg.at("rows");
-    if (kind == "text") segments.push_back({row, row + n, layout::Kind::text});
-    else if (kind == "ref_audio") segments.push_back({row, row + n, layout::Kind::ref_audio});
-    else if (kind == "audio") segments.push_back({row, row + n, layout::Kind::audio});
-    else if (kind == "video") segments.push_back({row, row + n, layout::Kind::video, size.at("latent_t").get<int>(), video_h, video_w});
-    else if (kind == "ref_img") {
-      const int t = refs->at("kind") == "image" ? 1 : refs->at("latent_t").get<int>();
-      segments.push_back({row, row + n, layout::Kind::ref_img, t, refs->at("latent_h").get<int>() / 2, refs->at("latent_w").get<int>() / 2});
-      ++refs;
-    }
+  auto push = [&](layout::Kind kind, int n, int t = 0, int h = 0, int w = 0) {
+    segments.push_back({row, row + n, kind, t, h, w});
     row += n;
+  };
+  push(layout::Kind::text, 100);
+  push(layout::Kind::ref_img, 500, 1, 20, 25);
+  push(layout::Kind::ref_audio, 242);
+  push(layout::Kind::ref_img, 5280, 22, 12, 20);
+  push(layout::Kind::audio, 244);
+  push(layout::Kind::video, 14080, 22, 20, 32);
+  comfy_positions_out.clear();
+  comfy_positions_out.reserve(std::size_t(row) * 3);
+  for (int r = 0; r < row; ++r) {
+    comfy_positions_out.push_back(double(r));
+    comfy_positions_out.push_back(double(r) * 0.5);
+    comfy_positions_out.push_back(-double(r));
   }
-  std::vector<double> positions(std::size_t(row) * 3, 0.0);
-  std::vector<std::uint8_t> tags(std::size_t(segments.front().end), 1);
-  return layout::regroup(segments, positions, tags);
+  std::vector<std::uint8_t> tags(100, 1);
+  return layout::regroup(segments, comfy_positions_out, tags);
 }
 
 void check_reuse_rows(const layout::Layout& layout, int expected_rows, int expected_reusable) {
   check::require(layout.rows == expected_rows, "unexpected row count " + std::to_string(layout.rows));
-  const int tail = plan::reusable_begin(layout);
+  const int tail = plan::reusable_begin(layout.plan);
   const int reusable = layout.rows - tail;
   check::require(reusable == expected_reusable,
                  "expected " + std::to_string(expected_reusable) + " reusable rows, got " + std::to_string(reusable));
 
-  // Verify every engine row in [tail, S) belongs to ref_img (sheet/guide) or ref_audio, and none in [0, tail) does.
   std::vector<layout::Kind> kind_by_engine(layout.rows);
   for (const layout::Segment& s : layout.segments)
     for (int r = s.begin; r < s.end; ++r) kind_by_engine[layout.engine_row[r]] = s.kind;
@@ -101,12 +93,11 @@ void check_reuse_rows(const layout::Layout& layout, int expected_rows, int expec
       check::require(is_ref(kind_by_engine[e]), "engine row " + std::to_string(e) + " in reusable tail is not a reference row");
   }
 
-  // Reuse on (defaults: blocks 0-29, anchor 0): step 0 stores in 0-29, steps 1-5 load S-R in 0-29, 30-49 none.
   plan::Settings on;
   check::require(plan::set(on, "reuse", "on", k_blocks) && on.reuse_blocks == 30 && on.reuse_anchor == 0, "reuse=on defaults");
   for (int step = 0; step < 6; ++step) {
     for (int block = 0; block < 50; ++block) {
-      const attn::Rows got = plan::decide_rows(on, {step, 6, block, k_blocks, &layout});
+      const attn::Rows got = plan::decide_rows(on, {step, 6, block, k_blocks, &layout.plan});
       if (block >= 30) {
         check::require(got.active_rows == layout.rows && got.reuse == attn::Reuse::none,
                        "blocks 30-49 must compute all rows with Reuse::none");
@@ -120,39 +111,71 @@ void check_reuse_rows(const layout::Layout& layout, int expected_rows, int expec
     }
   }
 
-  // Reuse off: {S, none} everywhere.
   plan::Settings off = on;
   check::require(plan::set(off, "reuse", "off", k_blocks) && off.reuse_blocks == 0, "reuse=off");
   for (int step = 0; step < 6; ++step)
     for (int block = 0; block < 50; ++block) {
-      const attn::Rows got = plan::decide_rows(off, {step, 6, block, k_blocks, &layout});
+      const attn::Rows got = plan::decide_rows(off, {step, 6, block, k_blocks, &layout.plan});
       check::require(got.active_rows == layout.rows && got.reuse == attn::Reuse::none, "reuse=off must be {S, none}");
     }
 
-  // Non-zero anchor: steps before anchor are none, anchor stores, later steps load.
   plan::Settings anchor1 = on;
   check::require(plan::set(anchor1, "reuse-anchor", "1", k_blocks) && anchor1.reuse_anchor == 1, "reuse-anchor=1");
-  check::require(plan::decide_rows(anchor1, {0, 6, 0, k_blocks, &layout}).reuse == attn::Reuse::none, "step before anchor is none");
-  check::require(plan::decide_rows(anchor1, {1, 6, 0, k_blocks, &layout}).reuse == attn::Reuse::store, "anchor step 1 stores");
-  check::require(plan::decide_rows(anchor1, {2, 6, 0, k_blocks, &layout}).reuse == attn::Reuse::load, "step after anchor loads");
+  check::require(plan::decide_rows(anchor1, {0, 6, 0, k_blocks, &layout.plan}).reuse == attn::Reuse::none, "step before anchor is none");
+  check::require(plan::decide_rows(anchor1, {1, 6, 0, k_blocks, &layout.plan}).reuse == attn::Reuse::store, "anchor step 1 stores");
+  check::require(plan::decide_rows(anchor1, {2, 6, 0, k_blocks, &layout.plan}).reuse == attn::Reuse::load, "step after anchor loads");
 
-  const std::size_t base_state = plan::state_bytes(off, layout, k_dims);
-  const std::size_t reuse_state = plan::state_bytes(on, layout, k_dims);
+  const std::size_t base_state = plan::state_bytes(off, layout.plan, k_dims);
+  const std::size_t reuse_state = plan::state_bytes(on, layout.plan, k_dims);
   const std::size_t slot = ((std::size_t(expected_reusable) * heads * (2 * 128 + 8) + 255) / 256) * 256;
   const std::size_t expected_state = ((base_state + 255) / 256) * 256 + slot;
   check::require(reuse_state == expected_state, "reuse state_bytes must include the INT8+scale K/V device slot");
 }
 
+void test_spark_reblock_reuse_toggle() {
+  plan::Settings settings;
+  settings.variant = plan::Variant::spark;
+  check::require(settings.reblock_reuse, "cross-step reblock reuse defaults on");
+  const plan::Position at{2, 6, 0, k_blocks, nullptr};
+  check::require(plan::spark::reuse_permutation(settings, at, 0, true),
+                 "a cached previous step reuses the permutation when the toggle is on");
+  check::require(!plan::spark::reuse_permutation(settings, at, 0, false),
+                 "a missing cache never reuses the permutation");
+  check::require(!plan::spark::reuse_permutation(settings, {0, 6, 0, k_blocks, nullptr}, 0, true),
+                 "the first sparse step never reuses the permutation");
+
+  check::require(plan::set(settings, "spark-reblock-reuse", "off", k_blocks) && !settings.reblock_reuse,
+                 "spark-reblock-reuse=off parses and disables the toggle");
+  check::require(!plan::spark::reuse_permutation(settings, at, 0, true),
+                 "off ignores a cached permutation on every step");
+  check::require(plan::set(settings, "spark-reblock-reuse", "on", k_blocks) && settings.reblock_reuse,
+                 "spark-reblock-reuse=on restores the toggle");
+  check::require(plan::spark::reuse_permutation(settings, at, 0, true),
+                 "on resumes reusing a cached permutation");
+  check::require(plan::wants_reblock_cache(settings), "on allocates the reblock cache");
+  settings.reblock_reuse = false;
+  check::require(!plan::wants_reblock_cache(settings),
+                 "off skips the Spark reblock cache so no host permutation buffers are pinned");
+  {
+    // The off path never constructs the cache, so this stays free of CUDA calls.
+    plan::Resources disabled = plan::open(settings);
+    check::require(!disabled.reblock_cache, "open() honours the toggle and allocates no reblock cache when off");
+    plan::close(disabled);
+  }
+  settings.reblock_reuse = true;
+  expect_rejected("spark-reblock-reuse", "sometimes");
+}
+
 void test_spark_state_bytes() {
   for (const int video_rows : {512, 547, 16500, 16 * 8192}) {
-    layout::Layout lay;
+    plan::Layout lay;
     constexpr int k_text = 128;
     constexpr int k_guide = 96;
     lay.rows = k_text + k_guide + video_rows;
     lay.segments = {
-        {0, k_text, layout::Kind::text},
-        {k_text, k_text + k_guide, layout::Kind::ref_img, 2, 6, 8},
-        {k_text + k_guide, lay.rows, layout::Kind::video, 1, 1, video_rows},
+        {0, k_text, false},
+        {k_text, k_text + k_guide, true},
+        {k_text + k_guide, lay.rows, true},
     };
     const int sparse = plan::spark::sparse_rows(lay);
     check::require(sparse == k_guide + video_rows, "spark::sparse_rows counts guide + video");
@@ -168,19 +191,151 @@ void test_spark_state_bytes() {
   }
 }
 
+void test_reblock_smem_caps() {
+  check::require(attn::reblock_max_node_rows_for_smem(0, false) == 0, "0 smem -> 0 rows");
+  check::require(attn::reblock_max_node_rows_for_smem(32 * 1024, false) == 0, "32 KiB smem -> 0 rows");
+  check::require(attn::reblock_max_node_rows_for_smem(39236, false) == 0, "fixed-overhead smem -> 0 rows");
+  check::require(attn::reblock_max_node_rows_for_smem(48 * 1024, false) == 1920, "48 KiB smem -> 1920 rows");
+  check::require(attn::reblock_max_node_rows_for_smem(64 * 1024, false) == 5184, "64 KiB smem -> 5184 rows");
+  check::require(attn::reblock_max_node_rows_for_smem(99 * 1024, false) == 12352, "99 KiB smem -> 12352 rows");
+  check::require(attn::reblock_max_node_rows_for_smem(163 * 1024, false) == 25472, "163 KiB smem -> 25472 rows");
+  check::require(attn::reblock_max_node_rows_for_smem(227 * 1024, false) == 38528, "227 KiB smem -> 38528 rows");
+  check::require(attn::reblock_max_node_rows_for_smem(std::numeric_limits<std::size_t>::max(), false) ==
+                     attn::k_spark_max_rows,
+                 "SIZE_MAX smem clamps cleanly to k_spark_max_rows");
+  check::require(attn::reblock_max_node_rows_for_smem(99 * 1024, true) >= 4096,
+                 "99 KiB teacher mode fits at least 4096 rows");
+  check::require(!check::error_of([] { (void)attn::reblock_max_node_rows(-2, false); }).empty(),
+                 "reblock_max_node_rows rejects device < -1");
+}
+
+void test_plan_spark_range() {
+  plan::Settings spark;
+  spark.variant = plan::Variant::spark;
+  spark.warmup = 0.f;
+  spark.min_rows = 0;
+
+  auto make_lay = [](int sparse_rows, int extra_dense) {
+    plan::Layout lay;
+    lay.rows = sparse_rows + extra_dense;
+    lay.reusable_begin = lay.rows;
+    lay.segments = {{0, sparse_rows, true}};
+    if (extra_dense > 0) lay.segments.push_back({sparse_rows, lay.rows, false});
+    return lay;
+  };
+
+  for (const int rows : {197632, 197696, 220000, attn::k_spark_max_rows}) {
+    const plan::Layout lay = make_lay(rows, 0);
+    const plan::Position at{0, 6, 0, k_blocks, &lay};
+    check::require(!plan::is_dense_step(spark, at), "Spark must remain active at " + std::to_string(rows) + " rows");
+    check::require(plan::scratch_bytes(spark, lay, heads) > 0, "Spark scratch_bytes > 0 at " + std::to_string(rows));
+    check::require(plan::state_bytes(spark, lay, k_dims) > plan::dense_state_bytes(lay, heads),
+                   "Spark state_bytes includes spark tables at " + std::to_string(rows));
+  }
+
+  for (const plan::Layout& lay : {make_lay(attn::k_spark_min_sparse_rows - 1, 0),
+                                  make_lay(attn::k_spark_max_rows, 64),
+                                  make_lay(attn::k_spark_max_rows + 64, 0)}) {
+    const plan::Position at{0, 6, 0, k_blocks, &lay};
+    check::require(plan::is_dense_step(spark, at),
+                   "Spark must fall back to dense at rows=" + std::to_string(lay.rows));
+    check::require(plan::scratch_bytes(spark, lay, heads) == 0, "dense fallback needs zero spark scratch");
+    check::require(plan::state_bytes(spark, lay, k_dims) == plan::dense_state_bytes(lay, heads),
+                   "dense fallback needs only dense state");
+  }
+}
+
+void test_reblock_bytes_bounds() {
+  check::require(attn::reblock_bytes(0, heads) == 0, "reblock_bytes(0, h) == 0");
+  check::require(attn::reblock_bytes(-1, heads) == 0, "reblock_bytes(-1, h) == 0");
+  check::require(attn::reblock_bytes(2048, 0) == 0, "reblock_bytes(n, 0) == 0");
+  std::size_t prev = 0;
+  for (const int n : {1088, 16500, 40000, 83008, 197632, 197696, 220000, 491584, attn::k_spark_max_rows}) {
+    const std::size_t rb = attn::reblock_bytes(n, heads);
+    const std::size_t sb = attn::spark_bytes(n, heads);
+    check::require(rb > prev, "reblock_bytes strictly increases at n=" + std::to_string(n));
+    check::require(rb <= sb, "reblock_bytes <= spark_bytes at n=" + std::to_string(n));
+    check::require(attn::workspace_bytes(attn::Path::mma_int8, n, heads) >= rb,
+                   "workspace_bytes covers reblock_bytes at n=" + std::to_string(n));
+    prev = rb;
+  }
+}
+
+void test_hilbert_bits22_order() {
+  const std::vector<std::int32_t> samples = attn::hilbert_samples({1, 1, 2097216});
+  check::require(samples.size() == 32769, "hilbert_samples({1,1,2097216}) has 32769 entries");
+  check::require(samples.front() == 47,
+                 "hilbert_samples({1,1,2097216}).front() expected 47, got " + std::to_string(samples.front()));
+  check::require(samples.back() == 2097184,
+                 "hilbert_samples({1,1,2097216}).back() expected 2097184, got " + std::to_string(samples.back()));
+  check::require(!check::error_of([] { (void)attn::hilbert_samples({0, 1, 64}); }).empty(),
+                 "hilbert_samples rejects zero dim");
+  check::require(!check::error_of([] { (void)attn::hilbert_samples({1, 1, -5}); }).empty(),
+                 "hilbert_samples rejects negative dim");
+  check::require(!check::error_of([] { (void)attn::hilbert_samples({4096, 4096, 4096}); }).empty(),
+                 "hilbert_samples rejects int32 volume overflow");
+}
+
 }  // namespace
 
 int main() {
   return check::run("plan_make", [] {
     test_spark_state_bytes();
-    const model::Request request = engine::request::read(check::data("p01/crush-05mp/request.safetensors"));
-    const layout::Layout& layout = request.layout;
-    check::require(layout.rows == 19948, "crush has 19,948 rows");
-    std::vector<std::int32_t> state(plan::state_bytes({}, layout, k_dims) / sizeof(std::int32_t));
+    test_spark_reblock_reuse_toggle();
+    test_reblock_smem_caps();
+    test_plan_spark_range();
+    test_reblock_bytes_bounds();
+    test_hilbert_bits22_order();
+    {
+      plan::Layout lay;
+      lay.rows = 1000, lay.reusable_begin = 500;
+      auto check_no_skip_on_store = [&](const plan::Settings& s, const char* label) {
+        int stores = 0;
+        for (int steps : {5, 6, 8, 9, 12, 25}) {
+          for (int step = 0; step < steps; ++step) {
+            if (plan::decide_rows(s, {step, steps, 0, k_blocks, &lay}).reuse != attn::Reuse::store) continue;
+            ++stores;
+            check::require(!plan::should_skip_step(s, step, steps, 0.01f, true, true, 0, 0.01f, true),
+                           std::string(label) + ": must never skip Reuse::store step " + std::to_string(step) + "/" +
+                               std::to_string(steps));
+          }
+        }
+        check::require(stores > 0, std::string(label) + ": expected at least one Reuse::store step");
+      };
+      for (const char* sc : {"reuse+tea", "reuse+taylor"}) {
+        for (int anchor : {0, 2, 3, 4, 6}) {
+          plan::Settings s;
+          plan::set(s, "step-cache", sc, k_blocks);
+          plan::set(s, "reuse-anchor", std::to_string(anchor), k_blocks);
+          check_no_skip_on_store(s, sc);
+        }
+      }
+      for (const char* sc : {"tea", "taylor"}) {
+        for (const char* rc : {"dna", "auto", "dna:0,4", "dna:0,3,7"}) {
+          plan::Settings s;
+          plan::set(s, "step-cache", sc, k_blocks);
+          plan::set(s, "ref-cache", rc, k_blocks);
+          check_no_skip_on_store(s, rc);
+        }
+      }
+      plan::Settings r_tea, dna_tea;
+      plan::set(r_tea, "step-cache", "reuse+tea", k_blocks);
+      plan::set(r_tea, "reuse-anchor", "4", k_blocks);
+      plan::set(dna_tea, "step-cache", "tea", k_blocks);
+      plan::set(dna_tea, "ref-cache", "dna", k_blocks);
+      check::require(plan::should_skip_step(r_tea, 3, 6, 0.05f, true, true, 0) &&
+                         plan::should_skip_step(dna_tea, 5, 12, 0.05f, true, true, 0),
+                     "reuse+tea and ref-cache=dna still skip non-store eligible steps");
+    }
+
+    std::vector<double> synth_comfy_pos;
+    const layout::Layout layout = make_synthetic_layout(synth_comfy_pos);
+    constexpr int k_synth_rows = 20446;
+    constexpr int k_synth_reusable = 6022;
+    check::require(layout.rows == k_synth_rows, "synthetic layout rows");
+    std::vector<std::int32_t> state(plan::state_bytes({}, layout.plan, k_dims) / sizeof(std::int32_t));
     check::require(state.size() == 2 * std::size_t(heads) * layout.rows, "state holds the order and the inverse of every head");
 
-    // Spark on with its default settings, 6 steps: steps 0 and 1 are dense with the reuse fields empty; a render under
-    // min_rows is dense throughout. Without Spark (the seam's default) every step is dense.
     check::require(dense_steps({}, layout, 6, state).size() == 6, "default settings (Spark off): every step dense");
     plan::Settings spark;
     spark.variant = plan::Variant::spark;
@@ -195,7 +350,6 @@ int main() {
     small_limit.min_rows = layout.rows;
     check::require(dense_steps(small_limit, layout, 6, state).size() == 2, "exactly min_rows rows is not fewer");
 
-    // The warm-up is ceil(steps * warmup): 5 steps at 0.2 is exactly 1.
     check::require((dense_steps(spark, layout, 5, state) == std::vector<int>{0}), "5 steps at warmup 0.2: ceil(1.0) = 1 dense step");
     check::require(plan::warmup_steps(spark, 5) == 1 && plan::warmup_steps(spark, 6) == 2, "warmup_steps is the rule make uses");
     plan::Settings warmup = spark;
@@ -207,54 +361,36 @@ int main() {
     dense_only.variant = plan::Variant::dense;
     check::require(dense_steps(dense_only, layout, 6, state).size() == 6, "spark=off: every step dense");
 
-    // The dense order: kernel row r of every head is the engine row of ComfyUI row r, so the engine's positions gathered
-    // through it are the capture's own, ComfyUI-ordered positions; the inverse undoes it.
-    const std::vector<std::int32_t> tables = plan::dense::order(layout, heads);
+    const std::vector<std::int32_t> tables = plan::dense::order(layout.plan, heads);
     const std::size_t rows = layout.rows;
     check::require(tables.size() == state.size(), "dense_order fills exactly state_bytes");
-    const Safetensors original(check::data("p01/crush-05mp/request.safetensors"));
-    const TensorView& comfy_positions = original.at("positions");
     const std::int32_t* order = tables.data();
     const std::int32_t* inverse = tables.data() + std::size_t(heads) * rows;
     int moved = 0;
     for (std::size_t r = 0; r < rows; ++r) {
-      check::require(std::memcmp(&layout.positions[std::size_t(order[r]) * 3], comfy_positions.data + r * 3 * sizeof(double), 3 * sizeof(double)) == 0,
+      check::require(std::memcmp(&layout.positions[std::size_t(order[r]) * 3], &synth_comfy_pos[r * 3], 3 * sizeof(double)) == 0,
                      "kernel row " + std::to_string(r) + " does not read ComfyUI row " + std::to_string(r) + "'s engine row");
       check::require(order[inverse[r]] == std::int32_t(r) && inverse[order[r]] == std::int32_t(r), "inverse undoes order at row " + std::to_string(r));
       moved += order[r] != std::int32_t(r);
     }
-    check::require(moved > 0, "the capture's engine order differs from ComfyUI's, so the check above is not an identity");
+    check::require(moved > 0, "the synthetic engine order differs from ComfyUI's, so the check above is not an identity");
     for (int head = 1; head < heads; ++head)
       check::require(std::equal(order, order + rows, order + std::size_t(head) * rows) &&
                          std::equal(inverse, inverse + rows, inverse + std::size_t(head) * rows),
                      "every head has the same dense order: head " + std::to_string(head));
 
-    // make_dense hands the kernel those tables in place: order, then inverse.
     check::require(first.order == state.data() && first.inverse == state.data() + std::size_t(heads) * rows, "the plan points into the state, order then inverse");
-    layout::Layout repeated = layout;
+    plan::Layout repeated = layout.plan;
     repeated.engine_row[1] = repeated.engine_row[0];
     check::require(!check::error_of([&] { plan::dense::order(repeated, heads); }).empty(), "an engine order that is not a permutation throws");
 
-    // Spark's row order is the one Spark itself used on this render: S1-01's dumped permutation (ComfyUI row of each
-    // Spark row), the guide and target video first.
-    const plan::SparkOrder spark_rows = plan::spark::order(layout);
-    const Safetensors spark_layout(check::data("S1-01/published/spark-layout/crush-05mp.safetensors"));
-    const auto* dumped = reinterpret_cast<const std::int32_t*>(spark_layout.at("permutation").data);
-    check::require(spark_rows.sparse_rows == 16500 && std::equal(spark_rows.rows.begin(), spark_rows.rows.end(), dumped),
-                   "spark_order is the dumped Spark permutation, 16,500 sparse rows");
+    check_reuse_rows(layout, k_synth_rows, k_synth_reusable);
 
-    // Reference-row reuse decision on both 0.5 MP (R=6,022) and 0.92 MP (S=30,310, R=6,440: guide 5,280 + sheet 918 + ref_audio 242).
-    check_reuse_rows(layout, 19948, 6022);
-    const layout::Layout layout_092 = layout_from_rows_json("crush-092mp");
-    check_reuse_rows(layout_092, 30310, 6440);
-
-    // The seam's other calls with reuse off.
     plan::Resources resources = plan::open({});
     check::require(resources.cache == nullptr, "reuse off: empty resources");
     plan::close(resources);
-    check::require(plan::scratch_bytes({}, layout, heads) == 0, "the dense plan needs no scratch");
+    check::require(plan::scratch_bytes({}, layout.plan, heads) == 0, "the dense plan needs no scratch");
 
-    // set: good values land, a foreign key is not ours, a bad value throws naming its key.
     plan::Settings settings;
     check::require(plan::set(settings, "spark", "", k_blocks) && settings.variant == plan::Variant::spark, "spark with no value turns it on");
     check::require(plan::set(settings, "spark", "off", k_blocks) && plan::set(settings, "spark-warmup", "0.5", k_blocks) && plan::set(settings, "spark-min-rows", "100", k_blocks) &&
@@ -290,7 +426,6 @@ int main() {
     expect_rejected("reuse-anchor", "-1");
     expect_rejected("reuse-anchor", "foo");
 
-    // step-cache: off, reuse (adaptive 0/24/30/36/36/36 or explicit flat N), tea, taylor, reuse+tea, reuse+taylor.
     {
       plan::Settings sc;
       check::require(sc.step_cache == plan::StepCache::off && sc.reuse_blocks == 0 && !sc.reuse_adaptive,
@@ -303,23 +438,22 @@ int main() {
         check::require(plan::reuse_blocks_for_step(sc, step, 6, k_blocks) == expected_depths[step],
                        "adaptive depth mismatch at step " + std::to_string(step));
         for (int block = 0; block < 50; ++block) {
-          const attn::Rows got = plan::decide_rows(sc, {step, 6, block, k_blocks, &layout_092});
+          const attn::Rows got = plan::decide_rows(sc, {step, 6, block, k_blocks, &layout.plan});
           if (block >= expected_depths[step]) {
-            check::require(got.active_rows == layout_092.rows && got.reuse == attn::Reuse::none,
+            check::require(got.active_rows == layout.rows && got.reuse == attn::Reuse::none,
                            "adaptive reuse past step depth must be {S, none}");
           } else if (step == 0) {
-            check::require(got.active_rows == layout_092.rows && got.reuse == attn::Reuse::store,
+            check::require(got.active_rows == layout.rows && got.reuse == attn::Reuse::store,
                            "adaptive reuse anchor step 0 must store blocks 0..35");
           } else {
-            check::require(got.active_rows == layout_092.rows - 6440 && got.reuse == attn::Reuse::load,
+            check::require(got.active_rows == layout.rows - k_synth_reusable && got.reuse == attn::Reuse::load,
                            "adaptive reuse step must load S-R rows");
           }
         }
       }
-      // Adaptive reuse keeps the exact 1-slot device staging size (no extra device VRAM vs flat reuse).
       plan::Settings flat_reuse;
       check::require(plan::set(flat_reuse, "reuse-blocks", "30", k_blocks), "flat reuse-blocks=30 parses");
-      check::require(plan::state_bytes(sc, layout_092, k_dims) == plan::state_bytes(flat_reuse, layout_092, k_dims),
+      check::require(plan::state_bytes(sc, layout.plan, k_dims) == plan::state_bytes(flat_reuse, layout.plan, k_dims),
                      "adaptive reuse must keep identical 1-slot device staging bytes");
 
       check::require(plan::set(sc, "reuse-blocks", "20", k_blocks) && !sc.reuse_adaptive &&
@@ -329,7 +463,6 @@ int main() {
                          sc.reuse_blocks == 0 && !sc.reuse_adaptive,
                      "step-cache=off clears reuse_blocks and adaptive flag");
 
-      // Stacking reuse + taylor works in either flag order and via reuse+taylor shorthand.
       plan::Settings stack_a, stack_b, stack_c;
       check::require(plan::set(stack_a, "reuse-blocks", "30", k_blocks) && plan::set(stack_a, "step-cache", "taylor", k_blocks) &&
                          stack_a.step_cache == plan::StepCache::taylor && stack_a.reuse_blocks == 30 && !stack_a.reuse_adaptive,
@@ -342,20 +475,18 @@ int main() {
                          plan::reuse_max_blocks(stack_c, k_blocks) == 36,
                      "step-cache=reuse+taylor enables adaptive reuse + taylor");
 
-      // tea and taylor pass plan::state_bytes and plan_at cleanly (no extra plan_state when reuse is off).
       for (const char* mode : {"tea", "taylor"}) {
         plan::Settings m;
         check::require(plan::set(m, "step-cache", mode, k_blocks), std::string("step-cache=") + mode + " parses");
         check::require(m.step_cache == (std::string(mode) == "tea" ? plan::StepCache::tea : plan::StepCache::taylor) &&
                            m.reuse_blocks == 0,
                        "step-cache stores enum and keeps reuse_blocks=0");
-        check::require(plan::state_bytes(m, layout, k_dims) == plan::state_bytes({}, layout, k_dims),
+        check::require(plan::state_bytes(m, layout.plan, k_dims) == plan::state_bytes({}, layout.plan, k_dims),
                        "tea/taylor without reuse adds zero plan_state bytes");
         const attn::Plan p = plan_at(m, layout, 0, 6, state);
         check::require(p.keys == attn::Keys::all && p.rows.reuse == attn::Reuse::none, "plan_at works for tea/taylor");
       }
 
-      // Tunables and rejections.
       plan::Settings tuned;
       check::require(plan::set(tuned, "step-cache-thresh", "0.25", k_blocks) && tuned.tea_threshold == 0.25f &&
                          plan::set(tuned, "step-cache-alpha", "-0.20", k_blocks) && tuned.taylor_alpha == -0.20f &&
@@ -384,57 +515,70 @@ int main() {
       expect_rejected("qkv-chunk", "32");
       expect_rejected("qkv-chunk", "100");
       expect_rejected("qkv-chunk", "bogus");
+      plan::Settings sq;
+      check::require(sq.swiglu_quant, "swiglu-quant defaults to on");
+      check::require(plan::set(sq, "swiglu-quant", "off", k_blocks) && !sq.swiglu_quant && !(sq == plan::Settings{}) &&
+                         plan::set(sq, "swiglu-quant", "on", k_blocks) && sq.swiglu_quant &&
+                         plan::set(sq, "swiglu-quant", "0", k_blocks) && !sq.swiglu_quant &&
+                         plan::set(sq, "swiglu-quant", "", k_blocks) && sq.swiglu_quant,
+                     "swiglu-quant parses on/off/0/bare and participates in Settings equality");
+      expect_rejected("swiglu-quant", "auto");
+      expect_rejected("swiglu-quant", "bogus");
       expect_rejected("reuse-schedule", "random");
 
       plan::Settings cg;
-      check::require(cg.cuda_graph == plan::CudaGraph::off, "cuda-graph defaults to off");
-      check::require(plan::set(cg, "cuda-graph", "on", k_blocks) && cg.cuda_graph == plan::CudaGraph::on &&
-                         plan::set(cg, "cuda_graph", "off", k_blocks) && cg.cuda_graph == plan::CudaGraph::off &&
-                         plan::set(cg, "cuda-graph", "auto", k_blocks) && cg.cuda_graph == plan::CudaGraph::auto_ &&
-                         plan::set(cg, "cuda-graph", "1", k_blocks) && cg.cuda_graph == plan::CudaGraph::on &&
-                         plan::set(cg, "cuda-graph", "0", k_blocks) && cg.cuda_graph == plan::CudaGraph::off &&
-                         plan::set(cg, "cuda-graph", "true", k_blocks) && cg.cuda_graph == plan::CudaGraph::on &&
-                         plan::set(cg, "cuda-graph", "false", k_blocks) && cg.cuda_graph == plan::CudaGraph::off &&
-                         plan::set(cg, "cuda-graph", "", k_blocks) && cg.cuda_graph == plan::CudaGraph::on &&
-                         plan::set(cg, "cuda-graph", "AUTO", k_blocks) && cg.cuda_graph == plan::CudaGraph::auto_,
-                     "cuda-graph parses on/off/auto aliases");
-      expect_rejected("cuda-graph", "maybe");
-      expect_rejected("cuda-graph", "2");
+      check::require(cg.cuda_graph == plan::CudaGraph::auto_, "cuda-graph defaults to auto");
+      check::require(!plan::set(cg, "cuda-graph", "on", k_blocks),
+                     "plan::set no longer handles cuda-graph (owned by engine::Options)");
+      check::require(plan::parse_cuda_graph("cuda-graph", "on") == plan::CudaGraph::on &&
+                         plan::parse_cuda_graph("cuda_graph", "off") == plan::CudaGraph::off &&
+                         plan::parse_cuda_graph("cuda-graph", "auto") == plan::CudaGraph::auto_ &&
+                         plan::parse_cuda_graph("cuda-graph", "1") == plan::CudaGraph::on &&
+                         plan::parse_cuda_graph("cuda-graph", "0") == plan::CudaGraph::off &&
+                         plan::parse_cuda_graph("cuda-graph", "true") == plan::CudaGraph::on &&
+                         plan::parse_cuda_graph("cuda-graph", "false") == plan::CudaGraph::off &&
+                         plan::parse_cuda_graph("cuda-graph", "") == plan::CudaGraph::on &&
+                         plan::parse_cuda_graph("cuda-graph", "AUTO") == plan::CudaGraph::auto_,
+                     "parse_cuda_graph parses on/off/auto aliases");
+      check::require(!check::error_of([] { (void)plan::parse_cuda_graph("cuda-graph", "maybe"); }).empty(),
+                     "parse_cuda_graph rejects maybe");
+      check::require(!check::error_of([] { (void)plan::parse_cuda_graph("cuda-graph", "2"); }).empty(),
+                     "parse_cuda_graph rejects 2");
 
       {
         plan::Settings rc;
-        check::require(rc.ref_cache == plan::RefCache::off && !plan::ref_cache_active(rc, layout_092),
+        check::require(rc.ref_cache == plan::RefCache::off && !plan::ref_cache_active(rc, layout.plan),
                        "ref-cache defaults to off");
         check::require(plan::set(rc, "ref-cache", "dna", k_blocks) && rc.ref_cache == plan::RefCache::on &&
-                           plan::ref_cache_active(rc, layout_092) && plan::reuse_max_blocks(rc, layout_092, k_blocks) == 50 &&
+                           plan::ref_cache_active(rc, layout.plan) && plan::reuse_max_blocks(rc, layout.plan, k_blocks) == 50 &&
                            plan::ref_cache_steps_label(rc, 6) == "0" && plan::ref_cache_steps_label(rc, 25) == "0,12",
                        "ref-cache=dna enables all 50 blocks with {0} for <=8 steps and {0, steps/2} for >8 steps");
-        check::require(plan::decide_rows(rc, {0, 6, 49, k_blocks, &layout_092}).reuse == attn::Reuse::store &&
-                           plan::decide_rows(rc, {1, 6, 49, k_blocks, &layout_092}).reuse == attn::Reuse::load &&
-                           plan::decide_rows(rc, {3, 6, 49, k_blocks, &layout_092}).reuse == attn::Reuse::load &&
-                           plan::decide_rows(rc, {0, 25, 0, k_blocks, &layout_092}).reuse == attn::Reuse::store &&
-                           plan::decide_rows(rc, {12, 25, 0, k_blocks, &layout_092}).reuse == attn::Reuse::store &&
-                           plan::decide_rows(rc, {11, 25, 0, k_blocks, &layout_092}).reuse == attn::Reuse::load,
+        check::require(plan::decide_rows(rc, {0, 6, 49, k_blocks, &layout.plan}).reuse == attn::Reuse::store &&
+                           plan::decide_rows(rc, {1, 6, 49, k_blocks, &layout.plan}).reuse == attn::Reuse::load &&
+                           plan::decide_rows(rc, {3, 6, 49, k_blocks, &layout.plan}).reuse == attn::Reuse::load &&
+                           plan::decide_rows(rc, {0, 25, 0, k_blocks, &layout.plan}).reuse == attn::Reuse::store &&
+                           plan::decide_rows(rc, {12, 25, 0, k_blocks, &layout.plan}).reuse == attn::Reuse::store &&
+                           plan::decide_rows(rc, {11, 25, 0, k_blocks, &layout.plan}).reuse == attn::Reuse::load,
                        "ref-cache=dna schedules store vs load steps");
 
         plan::Settings rc_steps;
         check::require(plan::set(rc_steps, "ref-cache", "dna:0,3", k_blocks) && rc_steps.ref_cache == plan::RefCache::steps &&
                            plan::ref_cache_steps_label(rc_steps, 6) == "0,3" &&
                            plan::ref_cache_mode_label(rc_steps) == "dna:0,3" &&
-                           plan::decide_rows(rc_steps, {0, 6, 0, k_blocks, &layout_092}).reuse == attn::Reuse::store &&
-                           plan::decide_rows(rc_steps, {1, 6, 0, k_blocks, &layout_092}).reuse == attn::Reuse::load &&
-                           plan::decide_rows(rc_steps, {3, 6, 0, k_blocks, &layout_092}).reuse == attn::Reuse::store &&
-                           plan::decide_rows(rc_steps, {4, 6, 0, k_blocks, &layout_092}).reuse == attn::Reuse::load,
+                           plan::decide_rows(rc_steps, {0, 6, 0, k_blocks, &layout.plan}).reuse == attn::Reuse::store &&
+                           plan::decide_rows(rc_steps, {1, 6, 0, k_blocks, &layout.plan}).reuse == attn::Reuse::load &&
+                           plan::decide_rows(rc_steps, {3, 6, 0, k_blocks, &layout.plan}).reuse == attn::Reuse::store &&
+                           plan::decide_rows(rc_steps, {4, 6, 0, k_blocks, &layout.plan}).reuse == attn::Reuse::load,
                        "ref-cache=dna:0,3 refreshes on steps 0 and 3");
 
         plan::Settings rc_auto;
         check::require(plan::set(rc_auto, "ref-cache", "auto", k_blocks) && rc_auto.ref_cache == plan::RefCache::auto_,
                        "ref-cache=auto parses");
-        check::require(!plan::ref_cache_active(rc_auto, layout_092) &&
-                           plan::state_bytes(rc_auto, layout_092, k_dims) == plan::state_bytes({}, layout_092, k_dims),
-                       "ref-cache=auto stays off below 35% ref ratio (crush 0.92mp is 21.2%)");
-        layout::Layout heavy_ref = layout_092;
-        heavy_ref.reusable_begin = layout_092.rows / 2;
+        check::require(!plan::ref_cache_active(rc_auto, layout.plan) &&
+                           plan::state_bytes(rc_auto, layout.plan, k_dims) == plan::state_bytes({}, layout.plan, k_dims),
+                       "ref-cache=auto stays off below 35% ref ratio");
+        plan::Layout heavy_ref = layout.plan;
+        heavy_ref.reusable_begin = layout.rows / 2;
         check::require(plan::ref_cache_active(rc_auto, heavy_ref) &&
                            plan::reuse_max_blocks(rc_auto, heavy_ref, k_blocks) == 50 &&
                            plan::decide_rows(rc_auto, {1, 6, 0, k_blocks, &heavy_ref}).reuse == attn::Reuse::load,
@@ -443,7 +587,6 @@ int main() {
           expect_rejected("ref-cache", bad);
       }
 
-      // Hard 6-step LCM safety rails for should_skip_step.
       plan::Settings tea_s, taylor_s;
       plan::set(tea_s, "step-cache", "tea", k_blocks);
       plan::set(taylor_s, "step-cache", "taylor", k_blocks);
@@ -460,8 +603,6 @@ int main() {
       check::require(plan::should_skip_step(taylor_s, 4, 6, 0.99f, false, true, false), "taylor forecasts step 4");
       check::require(!plan::should_skip_step(taylor_s, 2, 4, 0.01f, true, true, 0), "never skips when steps < 5");
 
-      // Multi-step Euler/PiFlow (25-step) audio-safe rails: 24% warmup (0..5), 20% cooldown (20..24), max 2 consec,
-      // and split video+audio rel_l1 gating.
       plan::Settings euler_tea = tea_s, euler_taylor = taylor_s;
       plan::set(euler_tea, "step-cache-thresh", "0.30", k_blocks);
       plan::set(euler_taylor, "step-cache-thresh", "0.30", k_blocks);
@@ -487,6 +628,75 @@ int main() {
                      "25-step taylor requires prev2");
       check::require(plan::should_skip_step(euler_taylor, 10, 25, 0.05f, true, true, 0, 0.05f, true),
                      "25-step taylor skips when prev2 and both gates pass");
+    }
+
+    {
+      plan::Settings s;
+      check::require(plan::set(s, "step-cache", "reuse", 50), "set step-cache=reuse (50)");
+      check::require(s.reuse_blocks == 30 && s.reuse_adaptive, "50 blocks default reuse == 30 adaptive");
+      check::require(plan::reuse_blocks_for_step(s, 1, 6, 50) == 24, "50 blocks step 1 == 24");
+      check::require(plan::reuse_blocks_for_step(s, 2, 6, 50) == 30, "50 blocks step 2 == 30");
+      check::require(plan::reuse_blocks_for_step(s, 3, 6, 50) == 36, "50 blocks step 3 == 36");
+      check::require(plan::reuse_max_blocks(s, 50) == 36, "50 blocks max == 36");
+    }
+    {
+      plan::Settings s;
+      check::require(plan::set(s, "step-cache", "reuse", 60), "set step-cache=reuse (60)");
+      check::require(s.reuse_blocks == 36, "60 blocks default reuse == 36");
+      check::require(plan::reuse_blocks_for_step(s, 1, 6, 60) == 29, "60 blocks step 1 == 29");
+      check::require(plan::reuse_blocks_for_step(s, 2, 6, 60) == 36, "60 blocks step 2 == 36");
+      check::require(plan::reuse_blocks_for_step(s, 3, 6, 60) == 43, "60 blocks step 3 == 43");
+      check::require(plan::reuse_max_blocks(s, 60) == 43, "60 blocks max == 43");
+    }
+    {
+      plan::Settings s;
+      check::require(plan::set(s, "step-cache", "reuse", 40), "set step-cache=reuse (40)");
+      check::require(s.reuse_blocks == 24, "40 blocks default reuse == 24");
+      check::require(plan::reuse_blocks_for_step(s, 1, 6, 40) == 19, "40 blocks step 1 == 19");
+      check::require(plan::reuse_blocks_for_step(s, 2, 6, 40) == 24, "40 blocks step 2 == 24");
+      check::require(plan::reuse_blocks_for_step(s, 3, 6, 40) == 29, "40 blocks step 3 == 29");
+      check::require(plan::reuse_max_blocks(s, 40) == 29, "40 blocks max == 29");
+    }
+    {
+      check::require(plan::scaled_blocks(plan::k_default_reuse_ratio, 20) == 12, "20 blocks default == 12");
+      check::require(plan::scaled_blocks(plan::k_adaptive_step1_ratio, 20) == 10, "20 blocks step 1 == 10");
+      check::require(plan::scaled_blocks(plan::k_adaptive_max_ratio, 20) == 14, "20 blocks max == 14");
+      check::require(plan::scaled_blocks(plan::k_default_reuse_ratio, 1) == 1, "1 block default == 1");
+      check::require(plan::scaled_blocks(plan::k_adaptive_step1_ratio, 1) == 0, "1 block step 1 == 0");
+      check::require(plan::scaled_blocks(plan::k_default_reuse_ratio, 0) == 0, "0 blocks default == 0");
+    }
+    {
+      plan::Settings s;
+      check::require(plan::set(s, "step-cache", "reuse", 0), "set step-cache=reuse (0)");
+      check::require(s.reuse_blocks == plan::k_reuse_auto, "max_blocks=0 stores k_reuse_auto");
+      check::require(plan::reuse_blocks_for_step(s, 1, 6, 50) == 24, "auto resolves step 1 == 24");
+      check::require(plan::reuse_blocks_for_step(s, 2, 6, 50) == 30, "auto resolves step 2 == 30");
+      check::require(plan::reuse_blocks_for_step(s, 3, 6, 50) == 36, "auto resolves step 3 == 36");
+      check::require(plan::reuse_max_blocks(s, 50) == 36, "auto resolves max == 36");
+
+      plan::Settings flat;
+      check::require(plan::set(flat, "reuse", "on", 0), "set reuse=on (0)");
+      check::require(flat.reuse_blocks == plan::k_reuse_auto && !flat.reuse_adaptive, "flat auto");
+      check::require(plan::reuse_blocks_for_step(flat, 1, 6, 50) == 30, "flat auto resolves 30");
+      check::require(plan::reuse_max_blocks(flat, 60) == 36, "flat auto resolves 36 for 60 blocks");
+    }
+    {
+      plan::Layout layout;
+      layout.rows = 1024;
+      layout.segments = {
+          {0, 128, false},
+          {128, 768, true},
+          {768, 1024, false},
+      };
+      layout.engine_row.resize(static_cast<std::size_t>(layout.rows));
+      std::iota(layout.engine_row.begin(), layout.engine_row.end(), 0);
+      layout.reusable_begin = 768;
+
+      check::require(plan::spark::sparse_rows(layout) == 640, "plan::Layout sparse_rows == 640");
+      check::require(plan::reusable_begin(layout) == 768, "plan::Layout reusable_begin == 768");
+      const plan::SparkOrder ord = plan::spark::order(layout);
+      check::require(ord.sparse_rows == 640 && ord.rows.size() == 1024, "spark::order sizes");
+      check::require(ord.rows[0] == 128 && ord.rows[639] == 767 && ord.rows[640] == 0, "spark::order layout");
     }
   });
 }

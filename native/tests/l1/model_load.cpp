@@ -3,6 +3,7 @@
 #include "gpu/profile.h"
 #include "int8_oracle.h"
 #include "lora/lora.h"
+#include "models/h3/lora_policy.h"
 #include "models/h3/dit.h"
 
 #include <algorithm>
@@ -17,7 +18,7 @@
 
 namespace {
 
-using namespace h3;
+using namespace tela;
 using check::require;
 using linear::Format;
 using oracle::Buffer;
@@ -167,11 +168,11 @@ void check_small_tensors(const model::Weights& w, const Safetensors& checkpoint)
     rounded.push_back({at + "adaln_proj.linear.bias", w.blocks[i].adaln_bias});
   }
   for (int i = 0; i < model::refiner_block_count; ++i) both("token_refiner.blocks." + std::to_string(i) + ".", w.refiner[i]);
-  as_stored.insert(as_stored.end(), {{"adaln_t_table", w.curve_table}, {"rope.inv_freq", w.inv_freq}, {"video_patch_proj.weight", w.video_patch}, {"video_patch_proj.bias", w.video_patch_bias},
-      {"audio_patch_proj.weight", w.audio_patch}, {"audio_patch_proj.bias", w.audio_patch_bias}, {"final_layer.norm.weight", w.head_norm}, {"final_layer.adaln_proj.linear.weight", w.head_adaln},
-      {"final_layer.video_out.weight", w.video_head}, {"final_layer.video_out.bias", w.video_head_bias}, {"final_layer.audio_out.weight", w.audio_head}, {"final_layer.audio_out.bias", w.audio_head_bias},
+  as_stored.insert(as_stored.end(), {{"adaln_t_table", w.curve_table}, {"rope.inv_freq", w.inv_freq}, {"video_patch_proj.weight", w.io.video_patch}, {"video_patch_proj.bias", w.io.video_patch_bias},
+      {"audio_patch_proj.weight", w.io.audio_patch}, {"audio_patch_proj.bias", w.io.audio_patch_bias}, {"final_layer.norm.weight", w.head_norm}, {"final_layer.adaln_proj.linear.weight", w.io.head_adaln},
+      {"final_layer.video_out.weight", w.head.video_w}, {"final_layer.video_out.bias", w.head.video_b}, {"final_layer.audio_out.weight", w.head.audio_w}, {"final_layer.audio_out.bias", w.head.audio_b},
       {"token_refiner.final_norm.weight", w.refiner_norm}, {"condition_proj.bias", w.condition.bias}});
-  rounded.push_back({"final_layer.adaln_proj.linear.bias", w.head_adaln_bias});
+  rounded.push_back({"final_layer.adaln_proj.linear.bias", w.io.head_adaln_bias});
   for (const auto& [name, pointer] : as_stored) {
     const TensorView& view = checkpoint.at(root + name);
     require(std::memcmp(download(pointer, view.bytes).data(), view.data, view.bytes) == 0, name + ": the heap's bytes are not the checkpoint's");
@@ -267,8 +268,8 @@ int main() {
     model::Model model;
     model.profile = gpu::pick(gpu::read(0), gpu::Overrides{.weights = linear::Format::int8});
     const std::vector<lora::Linear> linears = model::linears();
-    const lora::Stack none = lora::open(std::vector<lora::File>{}, linears);
-    const lora::Stack chain = lora::open(std::vector<lora::File>{{pika, 1.f}, {slider, 1.5f}}, linears);
+    const lora::Stack none = lora::open(std::vector<lora::File>{}, linears, model::lora_policy());
+    const lora::Stack chain = lora::open(std::vector<lora::File>{{pika, 1.f}, {slider, 1.5f}}, linears, model::lora_policy());
 
     for (const lora::Stack* stack : {&none, &chain}) std::printf("%s, first load: %.1f s\n", stack == &none ? "no LoRA" : render_set, timed_load(model, file, *stack, stream).seconds);
     const Cost plain = timed_load(model, file, none, stream);

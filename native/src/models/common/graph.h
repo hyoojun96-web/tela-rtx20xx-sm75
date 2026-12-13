@@ -13,11 +13,10 @@
 #include <variant>
 #include <vector>
 
-namespace h3::model {
+namespace tela::model {
 
 inline constexpr std::size_t k_max_graph_entries = 4;
 inline constexpr std::size_t k_max_warm_shapes = 16;
-inline constexpr int k_auto_max_tokens = 16384;
 
 enum class GraphReplay : std::uint8_t { hit, captured, fallback };
 
@@ -75,12 +74,15 @@ struct GraphCacheEntry {
   Key key{};
   cudaGraphExec_t exec = nullptr;
   Payload payload{};
+  int node_count = 0;
   std::uint64_t last_use = 0;
 };
 
-template <class Key, class Payload = std::monostate, std::size_t MaxEntries = k_max_graph_entries>
+template <class Key, class Payload = std::monostate, std::size_t MaxEntries = k_max_graph_entries,
+          class WarmKey = std::monostate, std::size_t MaxWarmShapes = k_max_warm_shapes>
 struct GraphCache {
   std::vector<GraphCacheEntry<Key, Payload>> entries;
+  std::vector<WarmKey> warmed_shapes;
   std::uint64_t clock = 0;
 
   GraphCache() = default;
@@ -102,15 +104,26 @@ struct GraphCache {
     return nullptr;
   }
 
-  GraphCacheEntry<Key, Payload>& insert(const Key& key, cudaGraphExec_t exec, Payload payload = {}) {
+  GraphCacheEntry<Key, Payload>& insert(const Key& key, cudaGraphExec_t exec, Payload payload = {},
+                                        int node_count = 0) {
     if (entries.size() >= MaxEntries) {
       auto victim = std::min_element(entries.begin(), entries.end(),
                                      [](const auto& a, const auto& b) { return a.last_use < b.last_use; });
       if (victim->exec) cudaGraphExecDestroy(victim->exec);
       entries.erase(victim);
     }
-    entries.push_back(GraphCacheEntry<Key, Payload>{key, exec, std::move(payload), ++clock});
+    entries.push_back(GraphCacheEntry<Key, Payload>{key, exec, std::move(payload), node_count, ++clock});
     return entries.back();
+  }
+
+  bool is_warmed(const WarmKey& shape) const {
+    return std::find(warmed_shapes.begin(), warmed_shapes.end(), shape) != warmed_shapes.end();
+  }
+
+  void mark_warmed(const WarmKey& shape) {
+    if (is_warmed(shape)) return;
+    if (warmed_shapes.size() >= MaxWarmShapes) warmed_shapes.erase(warmed_shapes.begin());
+    warmed_shapes.push_back(shape);
   }
 
   template <class Pred>
@@ -133,12 +146,16 @@ struct GraphCache {
       }
     }
     entries.clear();
+    warmed_shapes.clear();
+    clock = 0;
   }
 };
 
-template <class Key, class Payload, std::size_t MaxEntries, class RunFn, class MakePayloadFn>
-GraphCaptureResult capture_or_replay(GraphCache<Key, Payload, MaxEntries>& cache, const Key& key,
-                                     cudaStream_t stream, RunFn&& run_capture, MakePayloadFn&& make_payload,
+template <class Key, class Payload, std::size_t MaxEntries, class WarmKey, std::size_t MaxWarmShapes,
+          class RunFn, class MakePayloadFn>
+GraphCaptureResult capture_or_replay(GraphCache<Key, Payload, MaxEntries, WarmKey, MaxWarmShapes>& cache,
+                                     const Key& key, cudaStream_t stream, RunFn&& run_capture,
+                                     MakePayloadFn&& make_payload,
                                      GraphCacheEntry<Key, Payload>** out_entry = nullptr) {
   if (auto* hit = cache.find(key)) {
     CUDA_CHECK(cudaGraphLaunch(hit->exec, stream));
@@ -176,6 +193,12 @@ GraphCaptureResult capture_or_replay(GraphCache<Key, Payload, MaxEntries>& cache
     return {GraphReplay::fallback, cudaGetErrorName(end_err)};
   }
 
+  std::size_t raw_nodes = 0;
+  if (cudaGraphGetNodes(captured.graph, nullptr, &raw_nodes) != cudaSuccess) {
+    (void)cudaGetLastError();
+    raw_nodes = 0;
+  }
+
   detail::GraphExecHandle exec_guard;
   const cudaError_t inst_err = cudaGraphInstantiate(&exec_guard.exec, captured.graph, 0);
   if (inst_err != cudaSuccess || exec_guard.exec == nullptr) {
@@ -183,16 +206,16 @@ GraphCaptureResult capture_or_replay(GraphCache<Key, Payload, MaxEntries>& cache
     return {GraphReplay::fallback, cudaGetErrorName(inst_err)};
   }
 
-  auto& inserted = cache.insert(key, exec_guard.exec, make_payload());
+  auto& inserted = cache.insert(key, exec_guard.exec, make_payload(), static_cast<int>(raw_nodes));
   const cudaGraphExec_t exec = exec_guard.release();
   CUDA_CHECK(cudaGraphLaunch(exec, stream));
   if (out_entry) *out_entry = &inserted;
   return {GraphReplay::captured, nullptr};
 }
 
-template <class Key, class Payload, std::size_t MaxEntries, class RunFn>
-GraphCaptureResult capture_or_replay(GraphCache<Key, Payload, MaxEntries>& cache, const Key& key,
-                                     cudaStream_t stream, RunFn&& run_capture) {
+template <class Key, class Payload, std::size_t MaxEntries, class WarmKey, std::size_t MaxWarmShapes, class RunFn>
+GraphCaptureResult capture_or_replay(GraphCache<Key, Payload, MaxEntries, WarmKey, MaxWarmShapes>& cache,
+                                     const Key& key, cudaStream_t stream, RunFn&& run_capture) {
   return capture_or_replay(cache, key, stream, std::forward<RunFn>(run_capture), [] { return Payload{}; });
 }
 

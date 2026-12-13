@@ -11,50 +11,41 @@
 
 namespace {
 
-using namespace h3;
-using namespace h3::text_encoder;
+using namespace tela;
+using namespace tela::text_encoder;
+using test_gpu::DeviceBuf;
 
-template <class T>
-T* device(std::size_t count) {
-  void* p = nullptr;
-  CUDA_CHECK(cudaMalloc(&p, count * sizeof(T)));
-  return static_cast<T*>(p);
-}
-
-template <class T>
-T* put(const std::vector<T>& host) {
-  T* p = device<T>(host.size());
-  CUDA_CHECK(cudaMemcpy(p, host.data(), host.size() * sizeof(T), cudaMemcpyHostToDevice));
-  return p;
-}
-
-void run_case(const char* name, const Host& host, cudaStream_t stream) {
+void run_case(const char* name, const Config& cfg, const Tokenizer& tok, const Host& host, cudaStream_t stream) {
   const Safetensors dump(check::data(std::string("r3cap/") + name + "/text.safetensors"));
   const Safetensors oracle(check::data(std::string("R3-TE/oracle/") + name + ".safetensors"));
   const auto ids = check::read<std::int32_t>(dump, "lm.input_ids");
   const auto is_vision = check::read<std::uint8_t>(dump, "lm.visual_pos_mask");
-  const auto spans = check::read<std::int32_t>(dump, "lm.image_spans");  // [5, 2]: start, size
-  const int rows = int(ids.size()), prefix = spans[0] + spans[1] + 1;   // through the sheet's vision_end token
-  check::require(ids[prefix - 1] == vision_end, std::string(name) + ": the sheet span does not end at a vision_end token");
+  const auto spans = check::read<std::int32_t>(dump, "lm.image_spans");
+  const int rows = int(ids.size()), prefix = spans[0] + spans[1] + 1;
+  check::require(ids[prefix - 1] == tok.special_id("<|vision_end|>"),
+                 std::string(name) + ": the sheet span does not end at a vision_end token");
 
   Tokens tokens;
   tokens.ids = ids;
   const TensorView& position = dump.at("lm.position_ids");
-  for (std::size_t i = 0; i < position.bytes / 8; ++i) tokens.positions.push_back(float(reinterpret_cast<const std::int64_t*>(position.data)[i]));
+  for (std::size_t i = 0; i < position.bytes / 8; ++i)
+    tokens.positions.push_back(float(reinterpret_cast<const std::int64_t*>(position.data)[i]));
   const std::vector<std::int32_t> segments{0, rows - prefix};
-  const Rows r{.rows = rows, .prefix_rows = prefix, .cached_rows = prefix, .segments = put(segments), .clips = 1,
-               .rope = put(rope(tokens))};
-  float* d_h = device<float>(std::size_t(rows) * hidden);
-  __nv_bfloat16* d_prefix_kv = device<__nv_bfloat16>(std::size_t(2) * kv_heads * prefix * head_dim);
-  std::byte* slot = device<std::byte>(host.pieces.slot_bytes);
+  const DeviceBuf<std::int32_t> d_segments(segments);
+  const DeviceBuf<float2> d_rope(rope(tokens, cfg));
+  const Rows r{.rows = rows, .prefix_rows = prefix, .cached_rows = prefix, .segments = d_segments.ptr, .clips = 1,
+               .rope = d_rope.ptr};
+  DeviceBuf<float> d_h(std::size_t(rows) * cfg.hidden);
+  DeviceBuf<__nv_bfloat16> d_prefix_kv(std::size_t(2) * cfg.kv_heads * prefix * cfg.head_dim);
+  DeviceBuf<std::byte> slot(host.pieces.slot_bytes);
 
   nn::Ctx mc = nn::Ctx::measure();
   Layer dummy_w{};
-  dummy_w.qkv = {.rows = qkv_rows, .cols = hidden};
-  dummy_w.o = {.rows = hidden, .cols = q_heads * head_dim};
-  dummy_w.gate_up = {.rows = 2 * ffn, .cols = hidden};
-  dummy_w.down = {.rows = hidden, .cols = ffn};
-  forward_lm_layer(mc, 0, dummy_w, r, nullptr, nullptr);
+  dummy_w.qkv = {.rows = cfg.qkv_rows(), .cols = cfg.hidden};
+  dummy_w.o = {.rows = cfg.hidden, .cols = cfg.q_dim()};
+  dummy_w.gate_up = {.rows = 2 * cfg.ffn, .cols = cfg.hidden};
+  dummy_w.down = {.rows = cfg.hidden, .cols = cfg.ffn};
+  forward_lm_layer(mc, 0, cfg, dummy_w, r, nullptr, nullptr);
   Arena work_arena;
   work_arena.resize(mc.total_bytes());
 
@@ -62,18 +53,18 @@ void run_case(const char* name, const Host& host, cudaStream_t stream) {
   for (int layer : {0, 1, 48, 49}) {
     const std::string key = "lm.layer" + std::to_string(layer);
     const auto in_fp32 = check::read<float>(dump, key + ".in");
-    CUDA_CHECK(cudaMemcpy(d_h, in_fp32.data(), in_fp32.size() * sizeof(float), cudaMemcpyHostToDevice));
+    d_h.upload(in_fp32);
     const Pieces one{{host.pieces.copies[vision_pieces + layer]}, host.pieces.slot_bytes};
-    Ring ring(one, 1, slot, stream);
+    Ring ring(one, 1, slot.ptr, stream);
     nn::Ctx ctx = nn::Ctx::over(work_arena.at(0), work_arena.capacity(), stream);
-    forward_lm_layer(ctx, 0, layer_at(ring.acquire(0)), r, d_h, d_prefix_kv);
+    forward_lm_layer(ctx, 0, cfg, layer_at(ring.acquire(0), cfg), r, d_h.ptr, d_prefix_kv.ptr);
     ring.release(0);
-    std::vector<float> got(std::size_t(rows) * hidden);
-    CUDA_CHECK(cudaMemcpyAsync(got.data(), d_h, got.size() * sizeof(float), cudaMemcpyDeviceToHost, stream));
+    std::vector<float> got(std::size_t(rows) * cfg.hidden);
+    CUDA_CHECK(cudaMemcpyAsync(got.data(), d_h.ptr, got.size() * sizeof(float), cudaMemcpyDeviceToHost, stream));
     CUDA_CHECK(cudaStreamSynchronize(stream));
     const auto want = check::read<float>(oracle, "layer" + std::to_string(layer) + ".oracle");
-    const auto ours = te_test::rel_l2(got, want, is_vision, hidden);
-    const auto vs_ref = te_test::rel_l2(got, check::read<float>(dump, key + ".out"), is_vision, hidden);
+    const auto ours = te_test::rel_l2(got, want, is_vision, cfg.hidden);
+    const auto vs_ref = te_test::rel_l2(got, check::read<float>(dump, key + ".out"), is_vision, cfg.hidden);
     const double ref_err = te_test::bar(name, "layer" + std::to_string(layer), "all");
     const double limit = ref_err + 1.5e-4;
     const bool ok = ours.all <= limit;
@@ -89,10 +80,12 @@ void run_case(const char* name, const Host& host, cudaStream_t stream) {
 int main() {
   return test_gpu::run("text_encoder_layer", [] {
     const Safetensors file(te_test::checkpoint());
-    const Host host = load(file);
+    const Config cfg = Config::load(file);
+    const Tokenizer tok(check::repo("native/assets/qwen2-tokenizer"));
+    const Host host = load(file, cfg);
     cudaStream_t stream;
     CUDA_CHECK(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking));
-    for (const char* name : te_test::cases) run_case(name, host, stream);
+    for (const char* name : te_test::cases) run_case(name, cfg, tok, host, stream);
     CUDA_CHECK(cudaStreamDestroy(stream));
   });
 }

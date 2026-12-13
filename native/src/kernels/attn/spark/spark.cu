@@ -9,13 +9,11 @@
 #include <cstdint>
 #include <stdexcept>
 
-namespace h3::attn {
+namespace tela::attn {
 namespace {
 
 using spark::Buffers;
 using spark::Dims;
-
-constexpr int max_tiles = 65535;
 
 Dims dims_of(int rows, int heads) {
   Dims dims;
@@ -36,7 +34,7 @@ Dims validate(const Source& src, const SparkArgs& a) {
     throw std::runtime_error("run_spark: Input::qkv requires q_norm, k_norm, and rope");
   if (a.rows < 1 || a.heads < 1 || a.heads > 65535) throw std::runtime_error("run_spark: rows and heads must be positive");
   if (src.queries < 1 || src.queries > a.rows) throw std::runtime_error("run_spark: queries outside [1, rows]");
-  if (div_up(a.rows, tile) > max_tiles) throw std::runtime_error("run_spark: more rows than 16-bit key tile ids reach");
+  if (div_up(a.rows, tile) > k_spark_max_tiles) throw std::runtime_error("run_spark: more rows than 16-bit key tile ids reach");
   if (a.video_tokens < 1 || a.video_tokens > a.rows) throw std::runtime_error("run_spark: video_tokens outside [1, rows]");
   if (!(a.topk > 0.f && a.topk < 1.f)) throw std::runtime_error("run_spark: topk must be in (0, 1)");
   if (!a.query_permutation || !a.key_permutation) throw std::runtime_error("run_spark: the reblock permutations are required");
@@ -77,6 +75,7 @@ Buffers carve(void* workspace, const Dims& dims) {
   b.k = reinterpret_cast<std::int8_t*>(take(heads * rows_p * head_dim));
   b.k_scale = reinterpret_cast<float2*>(take(heads * rows_p * 8));
   b.v_scale = reinterpret_cast<float*>(take(heads * head_dim * 4));
+  const std::size_t split_begin = used;
   b.pool_mean = reinterpret_cast<float*>(take(heads * padded * head_dim * 4));
   b.k_mean = reinterpret_cast<float*>(take(heads * head_dim * 4));
   b.pool_k = reinterpret_cast<std::int8_t*>(take(heads * padded * head_dim));
@@ -85,6 +84,8 @@ Buffers carve(void* workspace, const Dims& dims) {
   b.centroid_scale = reinterpret_cast<float*>(take(heads * tiles * 4));
   b.centroid_mean = reinterpret_cast<float*>(take(heads * padded * head_dim * 4));
   b.anchor = reinterpret_cast<float*>(take(heads * head_dim * 4));
+  b.split_scratch = reinterpret_cast<std::byte*>(b.pool_mean);
+  b.split_scratch_bytes = used - split_begin;
   b.summary_k = reinterpret_cast<std::int8_t*>(take(heads * padded * head_dim));
   b.summary_scale = reinterpret_cast<float2*>(take(heads * padded * 8));
   b.summary_v = reinterpret_cast<std::int8_t*>(take(heads * head_dim * padded));

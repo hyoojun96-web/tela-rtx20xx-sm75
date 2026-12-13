@@ -1,13 +1,14 @@
 #pragma once
 
 #include "kernels/attn/common/ptx.cuh"
+#include "kernels/common/l2.cuh"
 #include "kernels/linear/nvfp4_format.h"
 
 #include <cute/arch/mma_sm120.hpp>
 
 #include <cstdint>
 
-namespace h3::attn::fp4 {
+namespace tela::attn::fp4 {
 
 inline constexpr float k_e2m1_max = 6.0f;
 inline constexpr float k_ue4m3_max = 448.0f;
@@ -198,15 +199,19 @@ __device__ __forceinline__ std::uint16_t quantize_row_128(const float (&x)[4], f
 }
 
 __device__ __forceinline__ void store_row_64(std::uint8_t* dst, std::uint16_t q4, int lane) {
-  const std::uint32_t hi = __shfl_xor_sync(0xffffffffu, std::uint32_t(q4), 1);
-  if ((lane & 1) == 0) *reinterpret_cast<std::uint32_t*>(dst + 2 * lane) = std::uint32_t(q4) | (hi << 16);
+  const std::uint32_t w0 =
+      std::uint32_t(q4) | (std::uint32_t(__shfl_xor_sync(0xffffffffu, std::uint32_t(q4), 1)) << 16);
+  const std::uint32_t w1 = __shfl_xor_sync(0xffffffffu, w0, 2);
+  const std::uint32_t w2 = __shfl_xor_sync(0xffffffffu, w0, 4);
+  const std::uint32_t w3 = __shfl_xor_sync(0xffffffffu, w1, 4);
+  if ((lane & 7) == 0) {
+    const std::uint64_t pol = l2::policy<l2::Evict::first>();
+    l2::st16<l2::Evict::first>(dst + 2 * lane, make_uint4(w0, w1, w2, w3), pol);
+  }
 }
 
-__device__ __forceinline__ void accumulate_pv_fp4(const std::uint32_t (&a)[4], std::uint32_t (&vb)[2][4],
-                                                  std::uint32_t v_base, std::uint32_t v_off0,
-                                                  const std::uint32_t* vsf, std::uint8_t sf0_lo, std::uint8_t sf0_hi,
-                                                  std::uint8_t sf1_lo, std::uint8_t sf1_hi, int lane,
-                                                  float (&o)[16][4]) {
+__device__ __forceinline__ std::uint32_t pack_sfa_p(std::uint8_t sf0_lo, std::uint8_t sf0_hi, std::uint8_t sf1_lo,
+                                                    std::uint8_t sf1_hi, int lane) {
   const int t4 = lane & 3;
   const std::uint32_t my_lo = (t4 & 1) ? std::uint32_t(sf1_lo) : std::uint32_t(sf0_lo);
   const std::uint32_t my_hi = (t4 & 1) ? std::uint32_t(sf1_hi) : std::uint32_t(sf0_hi);
@@ -216,7 +221,15 @@ __device__ __forceinline__ void accumulate_pv_fp4(const std::uint32_t (&a)[4], s
   const std::uint32_t b1 = (t4 & 2) ? my_lo : ot_lo;
   const std::uint32_t b2 = (t4 & 2) ? ot_hi : my_hi;
   const std::uint32_t b3 = (t4 & 2) ? my_hi : ot_hi;
-  const std::uint32_t sfa_p = b0 | (b1 << 8) | (b2 << 16) | (b3 << 24);
+  return b0 | (b1 << 8) | (b2 << 16) | (b3 << 24);
+}
+
+__device__ __forceinline__ void accumulate_pv_fp4(const std::uint32_t (&a)[4], std::uint32_t (&vb)[2][4],
+                                                  std::uint32_t v_base, std::uint32_t v_off0,
+                                                  const std::uint32_t* vsf, std::uint8_t sf0_lo, std::uint8_t sf0_hi,
+                                                  std::uint8_t sf1_lo, std::uint8_t sf1_hi, int lane,
+                                                  float (&o)[16][4]) {
+  const std::uint32_t sfa_p = pack_sfa_p(sf0_lo, sf0_hi, sf1_lo, sf1_hi, lane);
 
   const int sfb_l = sf_b_row(lane);
 #pragma unroll

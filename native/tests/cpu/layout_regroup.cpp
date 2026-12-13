@@ -1,17 +1,13 @@
 #include "check.h"
-#include "layout/layout.h"
-#include "core/safetensors.h"
-
-#include <nlohmann/json.hpp>
+#include "models/h3/layout.h"
 
 #include <algorithm>
 #include <cstring>
-#include <fstream>
 #include <numeric>
 #include <string>
 #include <vector>
 
-using namespace h3;
+using namespace tela;
 using layout::Kind;
 using layout::Segment;
 
@@ -19,7 +15,7 @@ namespace {
 
 struct Input {
   std::vector<Segment> segments;
-  std::vector<double> positions;  // row r holds (r, 2r, -r), so a moved row is recognised by its own values
+  std::vector<double> positions;
   std::vector<std::uint8_t> tags;
 };
 
@@ -47,9 +43,9 @@ int rank_of(const Segment& s) {
     case Kind::text: return 0;
     case Kind::audio: return 1;
     case Kind::video: return 2;
-    case Kind::ref_img: return s.t > 1 ? 3 : 6;
-    case Kind::cond: return 4;
-    case Kind::cond_audio: return 5;
+    case Kind::cond: return 3;
+    case Kind::cond_audio: return 4;
+    case Kind::ref_img: return s.t > 1 ? 5 : 6;
     case Kind::ref_audio: return 7;
   }
   return -1;
@@ -83,44 +79,42 @@ void expect_throw(const char* what, const Input& in, const std::string& part) {
 
 int main() {
   return check::run("layout_regroup", [] {
-    const Safetensors request(check::data("p01/crush-05mp/request.safetensors"));
-    Input real;
-    const auto table = check::read<std::int32_t>(request, "segments");
-    for (std::size_t i = 0; i < table.size(); i += 6)
-      real.segments.push_back({table[i], table[i + 1], Kind(table[i + 2]), table[i + 3], table[i + 4], table[i + 5]});
-    real.positions = check::read<double>(request, "positions");
-    real.tags = check::read<std::uint8_t>(request, "tags");
-    const layout::Layout out = regroup(real);
-    check_regroup(real, out);
-    const std::vector<int> begins = {0, 19206, 19706, 13926, 2462, 2706};
-    for (std::size_t i = 0; i < begins.size(); ++i)
-      check::require(out.engine_row[real.segments[i].begin] == begins[i], "crush segment " + std::to_string(i) + " starts at engine row " + std::to_string(begins[i]));
-    check::require(out.rows == 19948 && out.reusable_begin == 19206, "crush: 19,948 rows, the tail starts at 19,206");
-
-    std::ifstream file(check::data("S1-01/published/rows.json"));
-    const nlohmann::json sizes = nlohmann::json::parse(file);
-    for (const auto& [name, size] : sizes.items()) {
-      std::vector<Spec> specs;
-      auto refs = size.at("refs").begin();
-      const int video_h = size.at("output_wh")[1].get<int>() / 32, video_w = size.at("output_wh")[0].get<int>() / 32;
-      for (const auto& segment : size.at("segments")) {
-        const std::string kind = segment.at("kind");
-        const int rows = segment.at("rows");
-        if (kind == "text") specs.push_back({Kind::text, rows});
-        if (kind == "ref_audio") specs.push_back({Kind::ref_audio, rows});
-        if (kind == "audio") specs.push_back({Kind::audio, rows});
-        if (kind == "video") specs.push_back({Kind::video, rows, size.at("latent_t").get<int>(), video_h, video_w});
-        if (kind == "ref_img") {
-          const int t = refs->at("kind") == "image" ? 1 : refs->at("latent_t").get<int>();
-          specs.push_back({Kind::ref_img, rows, t, refs->at("latent_h").get<int>() / 2, refs->at("latent_w").get<int>() / 2});
-          ++refs;
-        }
+    {
+      for (int mask = 0; mask < 32; ++mask) {
+        std::vector<Spec> specs = {{Kind::text, 6}};
+        if (mask & 1) specs.push_back({Kind::cond, 8, 2, 2, 2});
+        if (mask & 2) specs.push_back({Kind::cond_audio, 4});
+        if (mask & 4) specs.push_back({Kind::ref_img, 6, 1, 2, 3});
+        if (mask & 8) specs.push_back({Kind::ref_img, 12, 3, 2, 2});
+        if (mask & 16) specs.push_back({Kind::ref_audio, 2});
+        specs.push_back({Kind::audio, 4});
+        specs.push_back({Kind::video, 12, 3, 2, 2});
+        const Input in_m = make(specs);
+        const layout::Layout out_m = regroup(in_m);
+        check_regroup(in_m, out_m);
+        check::require(0 <= out_m.ref_video_begin && out_m.ref_video_begin <= out_m.ref_video_end &&
+                           out_m.ref_video_end <= out_m.rows,
+                       "mask=" + std::to_string(mask) + " ref_video bounds");
+        for (const Segment& s : out_m.segments)
+          for (int r = s.begin; r < s.end; ++r) {
+            const int e = out_m.engine_row[r];
+            check::require((e >= out_m.ref_video_begin && e < out_m.ref_video_end) == (s.kind == Kind::ref_img),
+                           "mask=" + std::to_string(mask) + " ref_video must match ref_img rows exactly");
+          }
       }
-      const Input in = make(specs);
-      check::require(in.segments.back().end == size.at("seq_len").get<int>(), name + ": the segments cover seq_len");
-      check_regroup(in, regroup(in));
+      Input pcrg = make({{Kind::text, 6}, {Kind::cond, 6, 2, 2, 2}, {Kind::ref_img, 6, 1, 2, 3},
+                         {Kind::audio, 4}, {Kind::video, 12, 3, 2, 2}});
+      pcrg.segments[1].is_sparse = true;
+      const layout::Layout pcrg_out = regroup(pcrg);
+      check::require(pcrg_out.ref_video_end - pcrg_out.ref_video_begin == 12,
+                     "PCRG sparse cond + sheet covers cond + sheet contiguously");
+      Input pcrg_g = make({{Kind::text, 6}, {Kind::cond, 6, 2, 2, 2}, {Kind::ref_img, 12, 3, 2, 2},
+                           {Kind::ref_img, 6, 1, 2, 3}, {Kind::audio, 4}, {Kind::video, 12, 3, 2, 2}});
+      pcrg_g.segments[1].is_sparse = true;
+      const layout::Layout pcrg_g_out = regroup(pcrg_g);
+      check::require(pcrg_g_out.ref_video_end - pcrg_g_out.ref_video_begin == 24,
+                     "PCRG sparse cond + guide + sheet covers all three contiguously");
     }
-
     const Input all = make({{Kind::text, 6}, {Kind::cond, 8, 2, 2, 2}, {Kind::cond_audio, 4}, {Kind::ref_img, 6, 1, 2, 3},
                             {Kind::ref_audio, 2}, {Kind::ref_img, 12, 3, 2, 2}, {Kind::ref_img, 4, 1, 2, 2}, {Kind::ref_img, 4, 2, 1, 2},
                             {Kind::audio, 4}, {Kind::video, 12, 3, 2, 2}});

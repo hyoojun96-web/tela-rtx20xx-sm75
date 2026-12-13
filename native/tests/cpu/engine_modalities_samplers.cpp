@@ -1,8 +1,8 @@
 #include "check.h"
-#include "engine/cache.h"
 #include "engine/media.h"
-#include "engine/pack.h"
-#include "engine/stages.h"
+#include "models/h3/cache.h"
+#include "models/h3/pack.h"
+#include "models/h3/stages.h"
 #include "models/h3/dwd_head.h"
 #include "models/h3/dit_sampler.h"
 
@@ -11,7 +11,7 @@
 #include <filesystem>
 #include <vector>
 
-using namespace h3;
+using namespace tela;
 namespace fs = std::filesystem;
 
 namespace {
@@ -38,15 +38,15 @@ engine::Guide make_guide(int frames, int h_px, int w_px) {
 int main() {
   return check::run("engine_modalities_samplers", [] {
     {
-      h3_inputs in{};
+      tela_inputs in{};
       in.prompt = "cinematic monochrome portrait";
       in.frames = 1;
       engine::PackSettings s;
       s.knots = {1.0f, 0.5f, 0.0f};
-      s.audio_mode = engine::AudioMode::forced;  // T2I must ignore forced audio cleanly (audio_t == 0)
+      s.audio_mode = engine::AudioMode::forced;
       const engine::Geometry g = engine::geometry(in, s);
       check::require(g.frames == 1 && g.video_t == 1 && g.audio_t == 0, "T2I geometry frame/latent/audio counts");
-      check::require(g.guide_frames == 0 && g.sheets.empty() && g.sheet_width == 0 && g.sheet_height == 0,
+      check::require(g.guides.empty() && g.sheets.empty() && g.sheet_width == 0 && g.sheet_height == 0,
                      "T2I geometry must have 0 sheets and 0 guide");
       check::require(g.width == g.height && g.width == 992, "T2I 0.92 MP default aspect must be 1:1 (992x992)");
 
@@ -65,8 +65,8 @@ int main() {
 
     {
       std::vector<std::uint8_t> rgb1(64 * 96 * 3, 128), rgb2(96 * 96 * 3, 64);
-      h3_picture pics[2] = {{rgb1.data(), 64, 96, 0.0}, {rgb2.data(), 96, 96, 0.0}};
-      h3_inputs in{};
+      tela_picture pics[2] = {{rgb1.data(), 64, 96, 0.0}, {rgb2.data(), 96, 96, 0.0}};
+      tela_inputs in{};
       in.prompt = "Edit <Picture 1> with glasses from <Picture 2>";
       in.sheets = pics;
       in.sheet_count = 2;
@@ -76,7 +76,7 @@ int main() {
       engine::PackSettings s;
       s.knots = {1.0f, 0.0f};
       const engine::Geometry g = engine::geometry(in, s);
-      check::require(g.frames == 1 && g.video_t == 1 && g.audio_t == 0 && g.sheets.size() == 2 && g.guide_frames == 0,
+      check::require(g.frames == 1 && g.video_t == 1 && g.audio_t == 0 && g.sheets.size() == 2 && g.guides.empty(),
                      "T2I multi-ref geometry mismatch");
 
       engine::Encoded e;
@@ -88,13 +88,13 @@ int main() {
     }
 
     {
-      h3_inputs in{};
+      tela_inputs in{};
       in.prompt = "ocean waves crashing at twilight";
       engine::PackSettings s;
       s.knots = {1.0f, 0.5f, 0.0f};
       s.audio_mode = engine::AudioMode::generate;
       const engine::Geometry g = engine::geometry(in, s);
-      check::require(g.frames == 73 && g.video_t == 22 && g.audio_t == 122 && g.guide_frames == 0 && g.sheets.empty(),
+      check::require(g.frames == 73 && g.video_t == 22 && g.audio_t == 122 && g.guides.empty() && g.sheets.empty(),
                      "T2V default geometry mismatch");
       check::require(g.width == 1312 && g.height == 736, "T2V 0.92 MP default 16:9 size must be 1312x736");
 
@@ -111,8 +111,7 @@ int main() {
 
       in.frames = 124;
       const engine::Geometry g124 = engine::geometry(in, s);
-      const engine::WindowPlan wp = engine::plan_windows(g124.video_t, g124.audio_t, 0, 73, 0, 0,
-                                                         g124.height / 16, g124.width / 16);
+      const engine::WindowPlan wp = engine::plan_windows(g124.video_t, g124.audio_t, 0, 73, 0);
       check::require(wp.is_windowed(), "T2V 124f with 73f window must be windowed");
       const engine::WindowPackContext wctx = engine::pack_windows(e, in, s, wp, false);
       check::require(wctx.windows.size() == wp.windows.size() && wctx.windows[0].cond_video.empty(),
@@ -123,7 +122,7 @@ int main() {
 
     {
       std::vector<std::uint8_t> sheet_rgb(128 * 192 * 3, 200);
-      h3_inputs in{};
+      tela_inputs in{};
       in.prompt = "The subject slowly smiles";
       in.sheet = sheet_rgb.data();
       in.sheet_width = 128;
@@ -133,14 +132,14 @@ int main() {
       s.knots = {1.0f, 0.0f};
       s.audio_mode = engine::AudioMode::none;
       const engine::Geometry g = engine::geometry(in, s);
-      check::require(g.frames == 22 && g.video_t == 7 && g.sheets.size() == 1 && g.guide_frames == 0,
+      check::require(g.frames == 22 && g.video_t == 7 && g.sheets.size() == 1 && g.guides.empty(),
                      "I2V geometry mismatch");
       check::require(g.height > g.width, "I2V auto aspect must follow portrait sheet");
 
       int prompt_calls = 0, sheet_calls = 0;
       engine::Encoders enc{};
-      enc.prompt = [&](const h3_inputs&, const engine::Geometry&) { ++prompt_calls; return make_prompt(16); };
-      enc.sheets = [&](const h3_inputs&, const engine::Geometry& gg) {
+      enc.prompt = [&](const tela_inputs&, const engine::Geometry&) { ++prompt_calls; return make_prompt(16); };
+      enc.sheets = [&](const tela_inputs&, const engine::Geometry& gg) {
         ++sheet_calls;
         return std::vector<engine::Sheet>{make_sheet(gg.sheets[0].height, gg.sheets[0].width)};
       };
@@ -158,8 +157,8 @@ int main() {
     {
       std::vector<std::uint8_t> r1(64 * 64 * 3, 10), r2(64 * 64 * 3, 20), r3(64 * 64 * 3, 30);
       std::vector<std::uint8_t> guide_rgb(22 * 64 * 64 * 3, 40);
-      h3_picture pics[3] = {{r1.data(), 64, 64, 0.0}, {r2.data(), 64, 64, 0.0}, {r3.data(), 64, 64, 0.0}};
-      h3_inputs in{};
+      tela_picture pics[3] = {{r1.data(), 64, 64, 0.0}, {r2.data(), 64, 64, 0.0}, {r3.data(), 64, 64, 0.0}};
+      tela_inputs in{};
       in.prompt = "<Picture 1> wearing <Picture 2> and <Picture 3> moving like <Video 1>";
       in.sheets = pics;
       in.sheet_count = 3;
@@ -174,17 +173,17 @@ int main() {
       s.knots = {1.0f, 0.0f};
       s.audio_mode = engine::AudioMode::none;
       const engine::Geometry g = engine::geometry(in, s);
-      check::require(g.sheets.size() == 3 && g.guide_frames == 22, "Multi-Ref Ref2VA geometry mismatch");
+      check::require(g.sheets.size() == 3 && g.guides.size() == 1 && g.guides[0].frames == 22, "Multi-Ref Ref2VA geometry mismatch");
       engine::Encoded e;
       e.prompt = make_prompt(40);
       for (const auto& sg : g.sheets) e.sheets.push_back(make_sheet(sg.height, sg.width));
-      e.guide = make_guide(g.guide_frames, g.guide_height, g.guide_width);
+      e.guides = {make_guide(g.guides[0].frames, g.guides[0].height, g.guides[0].width)};
       const model::Request req = engine::pack(e, in, s);
       check::require(req.layout.segments.size() == 7, "Multi-Ref Ref2VA expects text + 3 sheets + guide + audio + video");
     }
 
     {
-      h3_inputs in{};
+      tela_inputs in{};
       in.prompt = "a detailed cinematic shot";
       in.frames = 1;
       in.width = 256;
@@ -210,13 +209,13 @@ int main() {
     }
 
     {
-      const auto s2 = engine::piflow_sigmas(2, 12.f);
+      const auto s2 = model::shifted_schedule(2, 12.f);
       check::require(s2.size() == 3, "2-step pi-Flow needs 3 sigmas");
       check::require(s2[0] == 1.f, "2-step pi-H3 1.5 sigma[0] must be 1.0");
       check::require(std::abs(s2[1] - float(6.0 / 7.0)) < 1e-6f, "2-step pi-H3 1.5 sigma[1] mismatch");
       check::require(s2[2] == 0.f, "2-step sigma[2] must be 0");
 
-      const auto s4 = engine::piflow_sigmas(4, 12.f);
+      const auto s4 = model::shifted_schedule(4, 12.f);
       check::require(s4.size() == 5 && s4[4] == 0.f, "4-step pi-Flow needs 5 sigmas ending in 0");
       for (std::size_t i = 1; i < s4.size(); ++i)
         check::require(s4[i] < s4[i - 1], "4-step pi-Flow sigmas must strictly decrease");
@@ -225,14 +224,37 @@ int main() {
       check::require(std::abs(s4[2] - 0.9f) < 1e-6f, "4-step pi-H3 1.5 sigma[2] mismatch");
       check::require(std::abs(s4[3] - float(2.0 / 3.0)) < 1e-6f, "4-step pi-H3 1.5 sigma[3] mismatch");
 
-      const auto s4_custom = engine::piflow_sigmas(4, 12.f, 0.96f, 0.6f);
+      const auto s4_custom = model::shifted_schedule(4, 12.f, 0.96f, 0.6f);
       check::require(s4_custom.size() == 5 && s4_custom[4] == 0.f, "custom pi-Flow needs 5 sigmas");
       check::require(std::abs(s4_custom[0] - (12.f * 0.96f / (1.f + 11.f * 0.96f))) < 1e-6f,
                      "custom pi-Flow max_raw_t override mismatch");
 
-      check::require(model::noise_count(model::Sampler::lcm, 6) == 5, "LCM noise count");
-      check::require(model::noise_count(model::Sampler::euler, 20) == 0, "Euler noise count must be 0");
-      check::require(model::noise_count(model::Sampler::piflow, 4) == 0, "piFlow noise count must be 0");
+      const std::vector<float> s6_zero{1.f, 0.8f, 0.6f, 0.4f, 0.2f, 0.1f, 0.f};
+      const std::vector<float> s1_nonzero{1.f, 0.5f};
+      check::require(model::noise_count(model::Sampler::lcm, s6_zero) == 5, "LCM noise count");
+      check::require(model::noise_count(model::Sampler::euler, s6_zero) == 0, "Euler noise count must be 0");
+      check::require(model::noise_count(model::Sampler::piflow, s4) == 0, "piFlow noise count must be 0");
+      check::require(model::noise_count(model::Sampler::lcm, s1_nonzero) == 1, "1-step nonzero terminal LCM noise count");
+      check::require(model::noise_count(model::Sampler::euler, s1_nonzero) == 0, "1-step nonzero terminal Euler noise count");
+
+      {
+        tela_inputs pin{};
+        pin.prompt = "minimal test";
+        pin.frames = 1;
+        pin.width = 256;
+        pin.height = 256;
+        engine::Encoded pe;
+        pe.prompt = make_prompt(8);
+        for (const auto& [name, smp] : model::sampler_names) {
+          engine::PackSettings ps;
+          ps.knots = s1_nonzero;
+          ps.sampler = smp;
+          const model::Request pr = engine::pack(pe, pin, ps);
+          const std::size_t want = model::needs_step_noise(smp) ? 1 : 0;
+          check::require(pr.step_noise_video.size() == want && pr.step_noise_audio.size() == want,
+                         std::string("pack 1-step nonzero terminal noise count mismatch for ") + std::string(name));
+        }
+      }
 
       check::require(model::SolH3DWDHead::output_frames(1) == 1 &&
                          model::SolH3DWDHead::output_frames(2) == 5 &&
@@ -244,7 +266,8 @@ int main() {
                   s2[0], s2[1], s2[2], s4[0], s4[3]);
     }
 
-    try {
+    {
+      check::ScratchDir scratch("modalities_write_image");
       const int w = 64, h = 48;
       std::vector<std::uint8_t> rgb(std::size_t(w) * h * 3);
       for (int y = 0; y < h; ++y) {
@@ -255,15 +278,14 @@ int main() {
           rgb[i + 2] = std::uint8_t(((x + y) * 3) & 255);
         }
       }
-      h3_outputs out{};
+      tela_outputs out{};
       out.frames = rgb.data();
       out.frame_count = 1;
       out.width = w;
       out.height = h;
 
-      const fs::path tmp_dir = fs::temp_directory_path();
-      const fs::path png = tmp_dir / "s10_01_test_image.png";
-      const fs::path jpg = tmp_dir / "s10_01_test_image.jpg";
+      const fs::path png = scratch.dir / "s10_01_test_image.png";
+      const fs::path jpg = scratch.dir / "s10_01_test_image.jpg";
       engine::write_image(out, png);
       const engine::Picture back_png = engine::read_picture(png);
       check::require(back_png.width == w && back_png.height == h && back_png.rgb == rgb,
@@ -271,12 +293,7 @@ int main() {
       engine::write_image(out, jpg);
       const engine::Picture back_jpg = engine::read_picture(jpg);
       check::require(back_jpg.width == w && back_jpg.height == h, "write_image JPG dimensions mismatch");
-      fs::remove(png);
-      fs::remove(jpg);
       std::printf("media::write_image PNG (bit-exact lossless) + JPG ok\n");
-    } catch (const std::exception& e) {
-      if (std::string(e.what()).find("ffmpeg") == std::string::npos) throw;
-      std::printf("media::write_image skipped (%s)\n", e.what());
     }
   });
 }

@@ -1,8 +1,8 @@
 #include "check.h"
 #include "core/os.h"
 #include "core/safetensors.h"
-#include "engine/options.h"
-#include "engine/pack.h"
+#include "models/h3/options.h"
+#include "models/h3/pack.h"
 #include "models/h3/refmod.h"
 
 #include <nlohmann/json.hpp>
@@ -15,7 +15,7 @@
 #include <string>
 #include <vector>
 
-using namespace h3;
+using namespace tela;
 namespace fs = std::filesystem;
 using check::require;
 
@@ -204,13 +204,55 @@ void test_blur_curves_and_mask() {
               refmod::parse_retention_preset("weak_reference") == 0.15f,
           "retention presets");
 
-  const std::array<refmod::CurveShape, 11> all_shapes = {
+  const std::array<refmod::CurveShape, 8> monotonic_shapes = {
       refmod::CurveShape::linear, refmod::CurveShape::ease, refmod::CurveShape::sigmoid, refmod::CurveShape::tanh,
       refmod::CurveShape::quadratic, refmod::CurveShape::cubic, refmod::CurveShape::exponential,
-      refmod::CurveShape::stair, refmod::CurveShape::elastic, refmod::CurveShape::bump, refmod::CurveShape::dip};
-  for (refmod::CurveShape sh : all_shapes) {
-    const double mid = refmod::ease(sh, 0.5);
-    require(std::isfinite(mid), "ease finite at 0.5");
+      refmod::CurveShape::stair};
+  for (refmod::CurveShape sh : monotonic_shapes) {
+    const double y0 = refmod::ease(sh, 0.0);
+    const double y1 = refmod::ease(sh, 1.0);
+    const bool is_asymptotic = (sh == refmod::CurveShape::sigmoid || sh == refmod::CurveShape::tanh);
+    require(is_asymptotic ? (y0 >= 0.0 && y0 < 0.01 && y1 > 0.99 && y1 <= 1.0)
+                          : (std::abs(y0) < 1e-12 && std::abs(y1 - 1.0) < 1e-12),
+            "monotonic curve endpoints out of range");
+    double prev = -1.0;
+    for (int i = 0; i <= 20; ++i) {
+      const double y = refmod::ease(sh, double(i) / 20.0);
+      require(std::isfinite(y) && y >= -1e-12 && y <= 1.0 + 1e-12, "monotonic curve value out of [0,1]");
+      require(y + 1e-12 >= prev, "monotonic curve decreased");
+      prev = y;
+    }
+  }
+  {
+    require(std::abs(refmod::ease(refmod::CurveShape::elastic, 0.0)) < 1e-12 &&
+                std::abs(refmod::ease(refmod::CurveShape::elastic, 1.0) - 1.0) < 1e-12,
+            "elastic endpoints must be 0 and 1");
+    for (int i = 0; i <= 20; ++i) {
+      const double y = refmod::ease(refmod::CurveShape::elastic, double(i) / 20.0);
+      require(std::isfinite(y) && y >= -0.5 && y <= 1.5, "elastic curve bounded and finite");
+    }
+  }
+  {
+    require(std::abs(refmod::ease(refmod::CurveShape::bump, 0.0)) < 1e-12 &&
+                std::abs(refmod::ease(refmod::CurveShape::bump, 0.5) - 1.0) < 1e-12 &&
+                std::abs(refmod::ease(refmod::CurveShape::bump, 1.0)) < 1e-12,
+            "bump endpoints and peak");
+    require(std::abs(refmod::ease(refmod::CurveShape::dip, 0.0) - 1.0) < 1e-12 &&
+                std::abs(refmod::ease(refmod::CurveShape::dip, 0.5)) < 1e-12 &&
+                std::abs(refmod::ease(refmod::CurveShape::dip, 1.0) - 1.0) < 1e-12,
+            "dip endpoints and trough");
+    for (int i = 0; i < 10; ++i) {
+      const double a = double(i) / 20.0, b = double(i + 1) / 20.0;
+      require(refmod::ease(refmod::CurveShape::bump, b) >= refmod::ease(refmod::CurveShape::bump, a) - 1e-12,
+              "bump rises on [0, 0.5]");
+      require(refmod::ease(refmod::CurveShape::dip, b) <= refmod::ease(refmod::CurveShape::dip, a) + 1e-12,
+              "dip falls on [0, 0.5]");
+      const double c = 0.5 + a, d = 0.5 + b;
+      require(refmod::ease(refmod::CurveShape::bump, d) <= refmod::ease(refmod::CurveShape::bump, c) + 1e-12,
+              "bump falls on [0.5, 1]");
+      require(refmod::ease(refmod::CurveShape::dip, d) >= refmod::ease(refmod::CurveShape::dip, c) - 1e-12,
+              "dip rises on [0.5, 1]");
+    }
   }
   const refmod::CurveSpec start_c{refmod::CurveDirection::concept_at_start, refmod::CurveShape::linear, 1.0f, true};
   const auto s_vals = refmod::curve_strengths(start_c, 5);
@@ -242,26 +284,61 @@ void test_resolve_options_and_pack(const fs::path& dir) {
   refmod::save(saved, std::span(&img, 1));
   require(refmod::resolve_path("r25_hero", models) == saved, "bare load path resolves into $TELA_MODELS/refmods/");
 
+  {
+    const fs::path rm_home = dir / "rm_home";
+    const fs::path rm_tela = rm_home / ".tela" / "models";
+    const fs::path rm_comfy = rm_home / "ComfyUI" / "models";
+    const fs::path rm_cwd = dir / "rm_cwd";
+    fs::create_directories(rm_comfy / "refmods");
+    fs::create_directories(rm_cwd);
+    check::EnvGuard g_home("HOME", rm_home.string()), g_up("USERPROFILE", rm_home.string()),
+                           g_tm("TELA_MODELS"), g_cm("COMFYUI_MODELS");
+
+    const fs::path comfy_rm = rm_comfy / "refmods" / "comfy_hero.safetensors";
+    refmod::save(comfy_rm, std::span(&img, 1));
+
+    require(refmod::resolve_save_path("new_hero") == rm_tela / "refmods" / "new_hero.safetensors",
+            "bare save path writes to ~/.tela/models/refmods/, NEVER ComfyUI");
+    for (const char* bad_out : {".", "..", "C:hero", "C:"}) {
+      require(!check::error_of([&] { (void)refmod::resolve_save_path(bad_out); }).empty(),
+              std::string("resolve_save_path rejects invalid output: ") + bad_out);
+    }
+
+    const fs::path orig_cwd = fs::current_path();
+    struct CwdGuard { fs::path p; ~CwdGuard() { std::error_code ec; fs::current_path(p, ec); } } cg{orig_cwd};
+    fs::current_path(rm_cwd);
+    refmod::save(rm_cwd / "comfy_hero.safetensors", std::span(&img, 1));
+    refmod::save(rm_cwd / "cwd_only.safetensors", std::span(&img, 1));
+
+    const auto roots = parse::model_search_roots();
+    require(refmod::resolve_path("comfy_hero", roots) == comfy_rm,
+            "bare refmod resolves from ComfyUI root and is never hijacked by CWD");
+    require(!check::error_of([&] { (void)refmod::resolve_path("cwd_only", roots); }).empty(),
+            "bare refmod missing from roots throws even when present in CWD");
+    require(refmod::resolve_path("./cwd_only.safetensors", roots) == fs::path("./cwd_only.safetensors"),
+            "explicit ./path refmod bypasses roots");
+  }
+
   const auto sp = refmod::parse_spec("r25_hero:0.6:3");
   require(sp.path == "r25_hero" && std::abs(sp.strength - 0.6f) < 1e-6f && sp.copies == 3, "parse_spec");
   require(!check::error_of([] { (void)refmod::parse_spec("hero:1.5"); }).empty(), "strength > 1 rejected");
   require(!check::error_of([] { (void)refmod::parse_spec("hero:0.5:11"); }).empty(), "copies > 10 rejected");
 
   const std::array<std::string_view, 2> refmod_pairs = {"refmod=hero:0.8:2", "refmod=style:0.5"};
-  const engine::Options opts = engine::parse(refmod_pairs);
+  const model::Options opts = model::parse(refmod_pairs);
   require(opts.refmods.size() == 2 && opts.refmods[0].copies == 2 && std::abs(opts.refmods[1].strength - 0.5f) < 1e-6f,
-          "engine::parse repeatable refmod");
+          "model::parse repeatable refmod");
   const std::array<std::string_view, 1> clear_pairs = {"refmod=none"};
-  const engine::Options cleared = engine::parse(clear_pairs, opts);
+  const model::Options cleared = model::parse(clear_pairs, opts);
   require(cleared.refmods.empty(), "refmod=none clears");
 
   engine::PackSettings ps;
   ps.knots = {1.f, 0.5f, 0.f};
   ps.audio_mode = engine::AudioMode::generate;
-  h3_inputs in{};
+  tela_inputs in{};
   in.width = 256, in.height = 256, in.frames = 5, in.seed = 7, in.prompt = "refmod parity";
   std::vector<std::uint8_t> dummy_rgb(256 * 256 * 3, 128);
-  h3_inputs in_sheet = in;
+  tela_inputs in_sheet = in;
   in_sheet.sheet = dummy_rgb.data(), in_sheet.sheet_width = 256, in_sheet.sheet_height = 256;
 
   engine::Encoded e_sheet;

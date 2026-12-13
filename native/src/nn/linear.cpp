@@ -8,7 +8,7 @@
 #include <algorithm>
 #include <stdexcept>
 
-namespace h3::nn {
+namespace tela::nn {
 namespace {
 
 struct LinearCall {
@@ -51,8 +51,8 @@ void exec(const Linear& lin, Ctx& c, const LinearCall& call, const LinearHooks& 
                                                  lin.in_features(), lin.w));
     auto y_tmp = need_y_tmp ? c.alloc<__nv_bfloat16>(n, lin.out_features()) : Tensor<__nv_bfloat16>{};
     auto br_ws = lin.has_branch()
-                     ? c.alloc_ws(lora::branch_scratch_bytes(lin.branch, n, lin.in_features(),
-                                                             linear::Input::plain, fuse_gate))
+                     ? c.alloc_ws(lora::branch_scratch_bytes(lin.branch, n, lin.in_features(), linear::Input::plain,
+                                                             fuse_gate, lin.out_features()))
                      : Workspace{};
     if (c.is_measuring()) continue;
     const auto in = detail::prep_linear_in(lin, c, call.norm_mode, nullptr, call.ada, call.x_in,
@@ -87,13 +87,18 @@ bool is_fused_int4_qnorm(linear::Format format, linear::Path path, const linear:
          (path != linear::Path::w4a8 && w.group_size == 128 && w.rank == 64);
 }
 
+bool is_fused_nvfp4_qnorm(linear::Format format, linear::Path path, const linear::Weight& w) noexcept {
+  return format == linear::Format::nvfp4 && path != linear::Path::w4a8 && w.rank == 32 && w.lora_down != nullptr &&
+         (w.cols % 256) == 0 && w.cols <= 5376;
+}
+
 bool can_emit_qnorm(linear::Format format, linear::Path path, const linear::Weight& w) noexcept {
   return is_fused_int4_qnorm(format, path, w) || format == linear::Format::nvfp4;
 }
 
 bool needs_qnorm_tmp(linear::Format format, linear::Path path, const linear::Weight& w) noexcept {
   return (format == linear::Format::int4 && !is_fused_int4_qnorm(format, path, w)) ||
-         (format == linear::Format::nvfp4 && w.rank > 0);
+         (format == linear::Format::nvfp4 && w.rank > 0 && !is_fused_nvfp4_qnorm(format, path, w));
 }
 
 linear::Coded run_quantize_norm(linear::Format format, linear::Path path, const AdaNorm& norm,
@@ -171,9 +176,11 @@ void finish_linear_out(const Linear& lin, Ctx& c, OutMode out_mode, const linear
     if (!plain.has_data())
       throw std::invalid_argument("Linear: branch LoRA requires CodedTensor::plain");
     if (cg)
-      lora::branch_gate(lin.branch, in_kind, plain.data, n, lin.in_features(), cg->raw(), br_ws.data, c.stream);
+      lora::branch_gate(lin.branch, in_kind, plain.data, n, lin.in_features(), cg->raw(), br_ws.data, c.stream,
+                        lin.out_features());
     else
-      lora::branch(lin.branch, in_kind, plain.data, n, lin.in_features(), dst.data, br_ws.data, c.stream);
+      lora::branch(lin.branch, in_kind, plain.data, n, lin.in_features(), dst.data, br_ws.data, c.stream,
+                   lin.out_features());
   };
   if (out_mode == OutMode::add_gate) {
     const Gate cg = gate_out->slice(local, n);
@@ -186,6 +193,10 @@ void finish_linear_out(const Linear& lin, Ctx& c, OutMode out_mode, const linear
       add_gated(c, cg, y_tmp);
     }
     emit_post(post, post_ctx, post_begin, post_end, global_r0, n, {}, &cg, plain, in_kind, c.stream);
+    return;
+  }
+  if (out_mode == OutMode::add_h && lin.format == linear::Format::bf16 && !lin.has_branch() && post == nullptr) {
+    linear::bf16::multiply_add(coded, lin.w, h_out.slice(global_r0, n).data, c.stream);
     return;
   }
   Tensor<__nv_bfloat16> dst = (out_mode == OutMode::write_y) ? y_out.slice(local, n) : y_tmp;
@@ -311,36 +322,58 @@ void Linear::add_to(Ctx& c, Tensor<const __nv_bfloat16> x, const Gate& gate,
        hooks);
 }
 
+namespace {
+
+CodedTensor wrap_coded(const Linear& lin, const linear::Coded& raw, Tensor<const __nv_bfloat16> plain,
+                       linear::Input kind) {
+  return {.codes = const_cast<void*>(raw.codes), .scale = const_cast<float*>(raw.scale),
+          .group_scale = const_cast<__half*>(raw.group_scale), .lora_t = const_cast<__nv_bfloat16*>(raw.lora_t),
+          .block_scale = const_cast<std::uint8_t*>(raw.block_scale), .format = lin.format, .path = lin.path,
+          .rows = raw.rows, .cols = raw.cols, .scale_stride = raw.scale_stride, .group_size = raw.group_size,
+          .rank = raw.rank, .hadamard = raw.hadamard, .plain = plain, .plain_kind = kind};
+}
+
+CodedTensor measure_coded(const Linear& lin, int rows, int cols, Tensor<const __nv_bfloat16> plain,
+                          linear::Input kind) {
+  const int grp = (lin.w.group_size == 256 || lin.w.group_size == 128 || lin.w.group_size == 64) ? lin.w.group_size : 64;
+  CodedTensor ct = CodedTensor::at(lin.format, lin.path, nullptr, rows, cols, grp, lin.w.rank, lin.w.hadamard);
+  ct.plain = plain;
+  ct.plain_kind = kind;
+  return ct;
+}
+
+}
+
 CodedTensor Linear::quantize(Ctx& c, Tensor<const __nv_bfloat16> x, linear::Input input) const {
   const int cols = (input == linear::Input::swiglu) ? (x.cols / 2) : x.cols;
   if (input == linear::Input::swiglu && (x.cols % 2 != 0))
     throw std::invalid_argument("Linear::quantize: swiglu input cols must be even");
   auto ws = c.alloc_ws(detail::coded_bytes_for(format, path, input, x.rows, cols, w));
   if (x.empty() || c.is_measuring()) {
-    const int grp = (w.group_size == 256 || w.group_size == 128 || w.group_size == 64) ? w.group_size : 64;
-    CodedTensor ct = CodedTensor::at(format, path, nullptr, x.rows, cols, grp, w.rank, w.hadamard);
-    ct.plain = x;
-    ct.plain_kind = input;
+    CodedTensor ct = measure_coded(*this, x.rows, cols, x, input);
     if (format == linear::Format::bf16 && input == linear::Input::plain)
       ct.codes = const_cast<__nv_bfloat16*>(x.data);
     return ct;
   }
-  const linear::Coded raw = linear::quantize(format, path, input, x.data, x.rows, cols, ws.data, c.stream, &w);
-  return {.codes = const_cast<void*>(raw.codes),
-          .scale = const_cast<float*>(raw.scale),
-          .group_scale = const_cast<__half*>(raw.group_scale),
-          .lora_t = const_cast<__nv_bfloat16*>(raw.lora_t),
-          .block_scale = const_cast<std::uint8_t*>(raw.block_scale),
-          .format = format,
-          .path = path,
-          .rows = raw.rows,
-          .cols = raw.cols,
-          .scale_stride = raw.scale_stride,
-          .group_size = raw.group_size,
-          .rank = raw.rank,
-          .hadamard = raw.hadamard,
-          .plain = x,
-          .plain_kind = input};
+  return wrap_coded(*this, linear::quantize(format, path, input, x.data, x.rows, cols, ws.data, c.stream, &w), x, input);
+}
+
+CodedTensor Linear::quantize_norm(Ctx& c, const AdaNorm& norm, Tensor<__nv_bfloat16> h, int r0, int n,
+                                  int tap_slot) const {
+  if (r0 < 0 || n < 0 || r0 > h.rows || n > h.rows - r0 || h.cols != in_features())
+    throw std::invalid_argument("Linear::quantize_norm: shape or range mismatch");
+  const bool fuse_qnorm = norm.can_fuse_quant() && linear::is_quantized(format) &&
+                          (!has_branch() || detail::can_emit_qnorm(format, path, w)) && !c.tap.active();
+  const bool need_norm_tmp = !fuse_qnorm || has_branch() || detail::needs_qnorm_tmp(format, path, w);
+  auto norm_tmp = need_norm_tmp ? c.alloc<__nv_bfloat16>(n, in_features()) : Tensor<__nv_bfloat16>{};
+  auto ws = c.alloc_ws(detail::coded_bytes_for(format, path, linear::Input::plain, n, in_features(), w));
+  if (n == 0 || c.is_measuring())
+    return measure_coded(*this, n, in_features(),
+                         need_norm_tmp ? Tensor<const __nv_bfloat16>(norm_tmp) : Tensor<const __nv_bfloat16>{},
+                         linear::Input::plain);
+  const auto in = detail::prep_linear_in(*this, c, detail::NormMode::ada, nullptr, &norm, {}, h, 0, r0, n,
+                                         fuse_qnorm, norm_tmp, ws, tap_slot);
+  return wrap_coded(*this, in.coded, in.plain, linear::Input::plain);
 }
 
 void Linear::forward_coded(Ctx& c, const CodedTensor& x, Tensor<__nv_bfloat16> y) const {
@@ -349,8 +382,9 @@ void Linear::forward_coded(Ctx& c, const CodedTensor& x, Tensor<__nv_bfloat16> y
     throw std::invalid_argument("Linear::forward_coded: shape or format mismatch");
   if (x.rows <= 0) return;
   auto tmp = c.scope();
-  auto br_ws = has_branch() ? c.alloc_ws(lora::branch_scratch_bytes(branch, x.rows, x.cols, x.plain_kind, false))
-                            : Workspace{};
+  auto br_ws = has_branch()
+                   ? c.alloc_ws(lora::branch_scratch_bytes(branch, x.rows, x.cols, x.plain_kind, false, out_features()))
+                   : Workspace{};
   if (c.is_measuring()) return;
   detail::finish_linear_out(*this, c, detail::OutMode::write_y, x.view(), x.plain, x.plain_kind,
                             br_ws, y, {}, nullptr, {}, false, nullptr, nullptr, 0, 0, 0, 0, x.rows);

@@ -1,6 +1,6 @@
 #pragma once
 
-#include "layout/layout.h"
+#include "models/h3/layout.h"
 #include "models/common/hessian.h"
 #include "models/h3/config.h"
 
@@ -11,7 +11,7 @@
 #include <string>
 #include <vector>
 
-namespace h3::model::hessian {
+namespace tela::model::hessian {
 
 enum class Modality : std::uint8_t { video = 0, audio = 1 };
 

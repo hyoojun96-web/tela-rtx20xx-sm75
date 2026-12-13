@@ -1,6 +1,7 @@
 #include "check.h"
 #include "core/check.h"
 #include "core/math.h"
+#include "gpu/profile.h"
 #include "kernels/linear/linear.h"
 #include "kernels/norm/norm.h"
 #include "test_gpu_utils.h"
@@ -12,12 +13,13 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <cstring>
 #include <string>
 #include <vector>
 
 namespace {
 
-using namespace h3;
+using namespace tela;
 using check::require;
 using test_gpu::DeviceBuf;
 using test_gpu::Int4DeviceWeight;
@@ -117,23 +119,23 @@ void check_swiglu_quantize_branch(Rng& rng, int m, int k_fc1, int n_half, int n_
   std::vector<__nv_bfloat16> h_act_ref(sz(m, n_half));
   for (int row = 0; row < m; ++row) {
     for (int col = 0; col < n_half; ++col) {
-      float g = __bfloat162float(h_fc1[sz(row, 2 * n_half) + col]);
-      float u = __bfloat162float(h_fc1[sz(row, 2 * n_half) + n_half + col]);
+      double g = test_gpu::scalar_f64(h_fc1[sz(row, 2 * n_half) + col]);
+      double u = test_gpu::scalar_f64(h_fc1[sz(row, 2 * n_half) + n_half + col]);
       for (std::size_t bi = 0; bi < branch_ranks.size(); ++bi) {
         const int r = branch_ranks[bi];
         const auto& mid = h_mids[bi];
         const auto& up = h_ups[bi];
-        float dg = 0.f, du = 0.f;
+        double dg = 0.0, du = 0.0;
         for (int k = 0; k < r; ++k) {
-          const float mv = __bfloat162float(mid[sz(row, r) + k]);
-          dg += mv * __bfloat162float(up[sz(col, r) + k]);
-          du += mv * __bfloat162float(up[sz(n_half + col, r) + k]);
+          const double mv = test_gpu::scalar_f64(mid[sz(row, r) + k]);
+          dg += mv * test_gpu::scalar_f64(up[sz(col, r) + k]);
+          du += mv * test_gpu::scalar_f64(up[sz(n_half + col, r) + k]);
         }
         g += dg;
         u += du;
       }
-      const float sw = (g / (1.f + std::exp(-g))) * u;
-      h_act_ref[sz(row, n_half) + col] = __float2bfloat16_rn(sw);
+      const double sw = test_gpu::silu(g) * u;
+      h_act_ref[sz(row, n_half) + col] = __float2bfloat16_rn(static_cast<float>(sw));
     }
   }
 
@@ -169,9 +171,23 @@ void check_swiglu_quantize_branch(Rng& rng, int m, int k_fc1, int n_half, int n_
 
 }
 
-int main() {
-  return test_gpu::run("kernels_linear_w4a8", [] {
+int main(int argc, char** argv) {
+  return test_gpu::run("kernels_linear_w4a8", [&] {
+    bool fast = false;
+    for (int i = 1; i < argc; ++i)
+      if (std::strcmp(argv[i], "--fast") == 0) fast = true;
     Rng rng(0x57413438ULL);
+    if (fast) {
+      for (int m : {1, 17}) check_plain(rng, m, 256, 512, 32, 256, false, m == 17);
+      check_plain(rng, 33, 256, 256, 32, 64, true);
+      check_epilogues_and_norm(rng, 33, 256, 256, 32, 256);
+      if (linear::swiglu_quant_supported(linear::Format::int4, linear::Path::w4a8, 256)) {
+        const auto p = test_gpu::check_int4_swiglu_quantize(rng, linear::Path::w4a8, 33, 256, 256, 256, 32, 32, 256);
+        require(p.q_diffs == 0 && p.y_rel < 1e-3, "w4a8 fast multiply_swiglu_quantize mismatch");
+        check_swiglu_quantize_branch(rng, 33, 256, 256, 256, 32, {32});
+      }
+      return;
+    }
     for (int m : {1, 17, 255, 513}) check_plain(rng, m, 256, 512, 32, 256, false, m == 17);
     check_plain(rng, 4096, 512, 512, 32, 256, true);
     check_plain(rng, 131, 9216, 3072, 32, 256, false);
@@ -185,14 +201,19 @@ int main() {
     check_epilogues_and_norm(rng, 145, 512, 512, 64, 128);
     check_epilogues_and_norm(rng, 73, 256, 320, 32, 64);
 
-    for (int r_fc1 : {32, 0}) {
-      const auto p = test_gpu::check_int4_swiglu_quantize(rng, linear::Path::w4a8, 277, 512, 512, 256, r_fc1, 32, 256);
-      std::printf("  [PASS] multiply_swiglu_quantize g=256 r_fc1=%d -> q_diffs=%zu y_rel=%.3e\n", r_fc1, p.q_diffs, p.y_rel);
-      require(p.q_diffs == 0 && p.y_rel < 1e-3, "w4a8 multiply_swiglu_quantize mismatch");
-    }
+    if (linear::swiglu_quant_supported(linear::Format::int4, linear::Path::w4a8, 256)) {
+      for (int r_fc1 : {32, 0}) {
+        const auto p = test_gpu::check_int4_swiglu_quantize(rng, linear::Path::w4a8, 277, 512, 512, 256, r_fc1, 32, 256);
+        std::printf("  [PASS] multiply_swiglu_quantize g=256 r_fc1=%d -> q_diffs=%zu y_rel=%.3e\n", r_fc1, p.q_diffs, p.y_rel);
+        require(p.q_diffs == 0 && p.y_rel < 1e-3, "w4a8 multiply_swiglu_quantize mismatch");
+      }
 
-    check_swiglu_quantize_branch(rng, 277, 512, 512, 256, 32, {32});
-    check_swiglu_quantize_branch(rng, 277, 512, 512, 256, 0, {16, 48});
+      check_swiglu_quantize_branch(rng, 277, 512, 512, 256, 32, {32});
+      check_swiglu_quantize_branch(rng, 277, 512, 512, 256, 0, {16, 48});
+    } else {
+      require(gpu::read(0).cc < 86, "w4a8 multiply_swiglu_quantize g=256 must be supported on sm_86+");
+      std::printf("  [SKIP] multiply_swiglu_quantize g=256 (opt-in SMEM < 100992 B)\n");
+    }
     check_w4a8_vs_w4a4_accuracy_gain(rng);
   });
 }

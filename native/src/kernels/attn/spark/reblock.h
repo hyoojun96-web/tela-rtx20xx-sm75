@@ -10,7 +10,7 @@
 #include <cstdint>
 #include <vector>
 
-namespace h3::attn {
+namespace tela::attn {
 
 struct Domain {
   const std::int32_t* rows = nullptr;
@@ -24,8 +24,8 @@ std::size_t reblock_bytes(int video_tokens, int heads);
 
 void fit_factor(const Source& src, const Domain& domain, __nv_bfloat16* factor, cudaStream_t stream);
 
-void reblock(const Source& src, const Domain& domain, const __nv_bfloat16* factor, void* scratch, std::int32_t* query_permutation,
-             std::int32_t* key_permutation, cudaStream_t stream);
+void reblock(const Source& src, const Domain& domain, const __nv_bfloat16* factor, void* scratch,
+             std::int32_t* query_permutation, std::int32_t* key_permutation, cudaStream_t stream);
 
 void reblock_chunked(const __nv_bfloat16* q_samples, const std::int8_t* k_int8, const float* k_scale,
                      const Domain& domain, void* scratch, std::int32_t* key_permutation, cudaStream_t stream);

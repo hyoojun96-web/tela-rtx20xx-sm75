@@ -3,8 +3,8 @@
 #include "core/check.h"
 #include "core/safetensors.h"
 #include "engine/media.h"
-#include "engine/options.h"
-#include "engine/stages.h"
+#include "models/h3/options.h"
+#include "models/h3/stages.h"
 #include "models/qwen3vl/qwen3vl.h"
 
 #include <cuda_bf16.h>
@@ -23,7 +23,7 @@
 
 namespace {
 
-using namespace h3;
+using namespace tela;
 namespace fs = std::filesystem;
 
 fs::path repo_root() { return fs::path(__FILE__).parent_path() / "../../.."; }
@@ -66,7 +66,7 @@ int main() {
     const engine::Clip crush_clip = engine::read_clip(crush_video);
     const engine::Clip aqm_clip = engine::read_clip(aqm_video);
 
-    h3_inputs in{};
+    tela_inputs in{};
     in.guide = crush_clip.frames.data(), in.guide_frames = crush_clip.count;
     in.guide_width = crush_clip.width, in.guide_height = crush_clip.height, in.guide_fps = 24.f;
     in.sheet = sheet_pic.rgb.data(), in.sheet_width = sheet_pic.width, in.sheet_height = sheet_pic.height;
@@ -75,7 +75,7 @@ int main() {
     in.audio_rate = crush_clip.audio_rate, in.audio_channels = 2;
     in.seed = 1001;
 
-    engine::Options defaults;
+    model::Options defaults;
     defaults.pack.knots = {1.0f, 0.972973f, 0.923077f, 0.8f, 0.571429f, 0.333333f, 0.0f};
     const engine::Geometry g = engine::geometry(in, defaults.pack);
     check::require(g.width == 736 && g.height == 1312 && g.frames == 73, "unexpected 0.92 MP crush geometry");
@@ -96,7 +96,7 @@ int main() {
     engine::Encoded enc;
     enc.prompt = codecs.encode_prompt(in, g, arena, stream, true);
     enc.sheet = codecs.encode_sheets(in, g, arena, stream).at(0);
-    enc.guide = codecs.encode_guide(in, g, arena, stream);
+    enc.guides = codecs.encode_guides(in, g, arena, stream);
     enc.sound = codecs.encode_sound(in, g, arena, stream);
 
     const Safetensors ref_sheet(check::data("r3cap/crush-092mp/sheet.safetensors"));
@@ -108,8 +108,8 @@ int main() {
 
     const Safetensors ref_guide(check::data("r3cap/crush-092mp/guide.safetensors"));
     const auto want_guide = check::read<float>(ref_guide, "Guide.latent");
-    check::require(enc.guide.latent.size() == want_guide.size(), "guide latent size mismatch");
-    const double guide_err = check::rel_l2(enc.guide.latent, want_guide);
+    check::require(enc.guides[0].latent.size() == want_guide.size(), "guide latent size mismatch");
+    const double guide_err = check::rel_l2(enc.guides[0].latent, want_guide);
     std::printf("guide rel_l2=%.4e (bar 5.0e-3)\n", guide_err);
     check::require(guide_err <= 5e-3, "guide latent rel_l2 exceeded bar");
 
@@ -119,14 +119,15 @@ int main() {
     const auto o_tgt = check::read<double>(aud_oracle, "latent_tgt");
     const auto r_ref = check::read<float>(aud_ref, "latent_ref");
     const auto r_tgt = check::read<float>(aud_ref, "latent_tgt");
-    const double err_aref = check::rel_l2(enc.sound.reference, o_ref);
+    const double err_aref = check::rel_l2(enc.sound.guide_refs[0].latent, o_ref);
     const double bar_aref = check::rel_l2(r_ref, o_ref);
-    const double err_atgt = check::rel_l2(enc.sound.target, o_tgt);
+    const double err_atgt = check::rel_l2(enc.sound.target.latent, o_tgt);
     const double bar_atgt = check::rel_l2(r_tgt, o_tgt);
     std::printf("sound ref=%.3e (bar %.3e) tgt=%.3e (bar %.3e)\n", err_aref, bar_aref, err_atgt, bar_atgt);
     check::require(err_aref <= bar_aref && err_atgt <= bar_atgt, "audio VAE latent exceeded reference error");
 
-    check::require(enc.prompt.tags.size() == 2880 && enc.prompt.states.size() == 2880ull * text_encoder::hidden,
+    check::require(enc.prompt.tags.size() == 2880 &&
+                       enc.prompt.states.size() == 2880ull * text_encoder::Config::qwen3vl_32b().hidden,
                    "unexpected crush-092mp prompt shape: tags=" + std::to_string(enc.prompt.tags.size()));
     for (const __nv_bfloat16 v : enc.prompt.states) check::require(std::isfinite(float(v)), "non-finite prompt state");
     const fs::path data_root = check::data("r3cap/crush-092mp").parent_path().parent_path();
@@ -141,7 +142,7 @@ int main() {
       check::require(te_err <= 0.1456, "prompt states rel_l2 exceeded FP32 oracle bar");
     }
 
-    h3_inputs in_aqm = in;
+    tela_inputs in_aqm = in;
     in_aqm.guide = aqm_clip.frames.data(), in_aqm.guide_frames = aqm_clip.count;
     in_aqm.guide_width = aqm_clip.width, in_aqm.guide_height = aqm_clip.height;
     in_aqm.prompt = aqm_prompt.c_str();
@@ -172,7 +173,7 @@ int main() {
     std::printf("decoded 73x1312x736 mean_rgb=%.2f audio_samples=%zu rate=%d\n", mean_px, dec.audio.size() / 2,
                 dec.audio_rate);
     check::require(mean_px > 5.0 && mean_px < 250.0, "decoded frames look blank/corrupted");
-    check::require(dec.audio_rate == in.audio_rate && dec.audio.size() == std::size_t(g.sound_cut) * 2 &&
+    check::require(dec.audio_rate == in.audio_rate && dec.audio.size() == std::size_t(g.guides[0].audio.cut) * 2 &&
                        std::memcmp(dec.audio.data(), in.audio, dec.audio.size() * sizeof(float)) == 0,
                    "audio passthrough did not match trimmed input audio bit-for-bit");
 

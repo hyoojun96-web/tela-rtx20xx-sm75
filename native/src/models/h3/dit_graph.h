@@ -9,12 +9,15 @@
 #include <cstdint>
 #include <vector>
 
-namespace h3::model {
+namespace tela::model {
 
 struct WarmShapeKey {
+  int device = 0;
   int rows = 0;
   int qkv_chunk = 0;
+  int head_groups = 1;
   int swiglu_chunk = 0;
+  bool swiglu_quant = true;
   linear::Format weights = linear::Format::int8;
   linear::Path linear = linear::Path::base;
   attn::Path dense = attn::Path::mma_int8;
@@ -23,9 +26,12 @@ struct WarmShapeKey {
 };
 
 struct GraphKey {
+  int device = 0;
   int rows = 0;
   int qkv_chunk = 0;
+  int head_groups = 1;
   int swiglu_chunk = 0;
+  bool swiglu_quant = true;
   int timesteps = 0;
   int range_count = 0;
   int cfg_branch = 0;
@@ -48,6 +54,8 @@ struct GraphKey {
   std::size_t attn_ws_bytes = 0;
   std::uintptr_t rope_ptr = 0;
   std::uintptr_t plan_state_ptr = 0;
+  std::uintptr_t plan_scratch_ptr = 0;
+  std::uintptr_t ref_branch_scratch_ptr = 0;
   std::uintptr_t step_curve_ptr = 0;
   std::uintptr_t step_ranges_ptr = 0;
   std::uintptr_t step_row_mod_ptr = 0;
@@ -63,15 +71,12 @@ struct GraphPerfSnapshot {
   perf::Fusion attn_gate;
   perf::Fusion swiglu_quant;
   perf::Fusion mlp_gate;
+  std::size_t pdl_launches = 0;
 };
 
 using GraphEntry = GraphCacheEntry<GraphKey, GraphPerfSnapshot>;
 
-struct DitGraphCache : GraphCache<GraphKey, GraphPerfSnapshot, k_max_graph_entries> {
-  std::vector<WarmShapeKey> warmed_shapes;
-
-  bool is_warmed(const WarmShapeKey& shape) const;
-  void mark_warmed(const WarmShapeKey& shape);
+struct DitGraphCache : GraphCache<GraphKey, GraphPerfSnapshot, k_max_graph_entries, WarmShapeKey> {
   void evict_branch(int cfg_branch) noexcept;
 };
 
@@ -80,12 +85,12 @@ struct GraphGate {
   const char* reason = nullptr;
 };
 
-GraphGate check_graph_gate(const Model& model, const Request& request, int step, int steps,
+GraphGate check_graph_gate(const Model& model, const Request& request, int step, int steps, float sigma,
                            const plan::Settings& attention, cudaStream_t stream);
 
 using EagerBlocksFn = void (*)(void* ctx, bool allow_block_progress);
 
-void dispatch_dit_blocks(Model& model, const Request& request, int step, int steps, const plan::Settings& attention,
-                         cudaStream_t stream, EagerBlocksFn run_eager, void* ctx);
+void dispatch_dit_blocks(Model& model, const Request& request, int step, int steps, float sigma,
+                         const plan::Settings& attention, cudaStream_t stream, EagerBlocksFn run_eager, void* ctx);
 
 }

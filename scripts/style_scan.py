@@ -6,17 +6,19 @@ import collections
 import json
 import re
 import subprocess
+import sys
 from pathlib import Path
 
 CPP_EXTS = {".h", ".hpp", ".cuh", ".cpp", ".cc", ".cu"}
 TEXT_EXTS = {".md", ".txt", ".py", ".sh", ".cmake", ".yml", ".yaml", ".json"}
 
 INVARIANT_KEYWORDS = re.compile(
-    r"\b(ptxas|spills?|swizzle|mma\.sync|m16n8k\d+|cp\.async|bar\.sync|mbarrier|smem|bank|lane|"
+    r"\b(ptx|ptxas|spills?|swizzle|mma\.sync|m16n8k\d+|cp\.async|bar\.sync|mbarrier|smem|bank|lane|"
     r"warp|__CUDA_ARCH__|sm_\d+|perf-lint-ok|NOLINT|clang-format|SPDX|Copyright|License|ABI|"
-    r"endian|aliasing|alignas|ub|race|fence|barrier|ldmatrix|stmatrix|tma|cvt\.|xor|bit\s*\d|"
-    r"permutation|layout|register|occupancy|cta|ieee|ulp|nan|inf|utf-?8|win32|posix|pdl|"
-    r"griddepcontrol|thp|iommu|wddm|sfence|fma|subnormal|cody-waite|movmatrix|prmt|evict_first|acq-rel|acquire|release)\b",
+    r"endian|aliasing|alignas|ub|race|fence|barrier|ldmatrix|stmatrix|tma|cvt\.|xor|bits?\b|"
+    r"permutation|layout|register|occupancy|cta|ieee|ulp|nan|inf|utf-?8|win32|posix|pdl(?:_\w+)?|"
+    r"griddepcontrol|thp|iommu|wddm|sfence|fma|subnormals?|cody-waite|movmatrix|prmt|evict_first|"
+    r"acq-rel|acquire|release|(?:ld|st)\.global|ldg|stg)\b",
     re.I,
 )
 BANNER_RE = re.compile(r"^\s*//\s*[-=*#_~]{4,}")
@@ -25,8 +27,28 @@ WIN32_RE = re.compile(r"\b_WIN32\b")
 NARROW_IO_RE = re.compile(
     r"\b(?:std::)?fopen\s*\(|\b(?:std::)?ofstream\s*(?:[A-Za-z_]\w*\s*)?(?:\(|\{)|\b(?:std::filesystem|fs)::rename\s*\("
 )
+NARROW_PATH_CAST_RE = re.compile(
+    r"\b(?:std::filesystem|fs)::path\s*\(\s*(?!\)|\"\"|std::u8string|\*)"
+)
+NARROW_PATH_VAR_RE = re.compile(
+    r"(?:^|\s)(?:const\s+)?(?:std::filesystem|fs)::path\s+[A-Za-z_]\w*\s*\(\s*(?!\)|\"\"|std::u8string)[^),;{}\n]+\)\s*;"
+)
 UNCHECKED_CUDA_RE = re.compile(r"^\s*(?:cuda(?:Malloc|Free|Memcpy|MemcpyAsync|Memset|MemsetAsync|StreamSynchronize|DeviceSynchronize|EventSynchronize|HostRegister|HostUnregister))\s*\(")
 MARKER_RE = re.compile(r"\b(TODO|FIXME|HACK|XXX)\b|#\s*\[Agent\]|//\s*\[Agent\]")
+LEGACY_H3_RE = re.compile(
+    r"\bnamespace\s+h3\b"
+    r"|(?<![A-Za-z0-9_])::h3::"
+    r"|(?<![A-Za-z0-9_:])h3::"
+    r"|\binclude/h3/"
+    r'|["<]h3/(?:engine|w4a4_c)\.h[">]'
+    r"|\b(?:H3_CHECK|H3_ABI_VERSION|H3_API|H3_STATIC|H3_BUILDING_SHARED|H3_VERSION"
+    r"|H3_STAGE_[A-Z0-9_]+|H3_PREVIEW_[A-Z0-9_]+|H3_ASSETS_DIR|H3_TESTS)\b"
+    r"|\b(?:h3_engine|h3_inputs|h3_outputs|h3_picture|h3_video|h3_audio_ref"
+    r"|h3_output_spec|h3_progress_event|h3_progress_fn|h3_stage|h3_preview"
+    r"|h3_open|h3_open_ex|h3_set|h3_render|h3_close|h3_error|h3_free_vram"
+    r"|h3_cancel|h3_abi_version|h3_quantize_checkpoint|h3_get_output_spec"
+    r"|h3_get_audio_latent|h3_set_progress|h3_preview_mode)\b"
+)
 INCLUDE_RE = re.compile(r'^\s*#\s*include\s+"([^"]+)"')
 CONSTEXPR_VAR_RE = re.compile(
     r"^\s*(?:(?:inline|static)\s+)*constexpr\s+(?:[A-Za-z_][\w:<>,\s\*&]*?)\s+([A-Za-z_]\w*)\s*(?:\[[^\]]*\]\s*)?(?:=|\{)"
@@ -69,7 +91,7 @@ def build_slices(root: Path) -> list[tuple[str, tuple[str, ...]]]:
         (
             "3_core_engine_cli",
             (
-                f"{pfx}src/core/", f"{pfx}src/gpu/", f"{pfx}src/layout/",
+                f"{pfx}src/core/", f"{pfx}src/gpu/",
                 f"{pfx}src/engine/", f"{pfx}apps/", f"{pfx}include/",
             ),
         ),
@@ -116,11 +138,13 @@ def is_public_c_header(rel: str) -> bool:
 
 def is_allowed_win32_file(rel: str) -> bool:
     name = Path(rel).name
+    norm = f"/{rel}"
     return (
         is_public_c_header(rel)
-        or name in ("os.h", "os.cpp", "check.cpp", "http.cpp")
-        or "/cli/" in f"/{rel}"
-        or "/apps/" in f"/{rel}"
+        or name in ("os.h", "check.cpp", "http.cpp")
+        or "/core/os/" in norm
+        or "/cli/" in norm
+        or "/apps/" in norm
     )
 
 
@@ -266,11 +290,18 @@ def scan_cpp_file(
         if not is_test_or_tool and WIN32_RE.search(code_part) and not is_allowed_win32_file(rel):
             hits.append({"line": idx, "rule": "win32_leak", "detail": stripped[:90]})
 
-        if not is_test_or_tool and NARROW_IO_RE.search(code_part) and Path(rel).name != "os.cpp":
+        if not is_test_or_tool and NARROW_IO_RE.search(code_part) and "/core/os/" not in norm_rel:
             hits.append({"line": idx, "rule": "narrow_io", "detail": stripped[:90]})
+
+        if not is_test_or_tool and "/core/os/" not in norm_rel and Path(rel).name != "parse.h":
+            if NARROW_PATH_CAST_RE.search(code_part) or (in_func_name is not None and NARROW_PATH_VAR_RE.search(code_part)):
+                hits.append({"line": idx, "rule": "narrow_path", "detail": stripped[:90]})
 
         if not is_test_or_tool and UNCHECKED_CUDA_RE.match(code_part):
             hits.append({"line": idx, "rule": "unchecked_cuda", "detail": stripped[:90]})
+
+        if m := LEGACY_H3_RE.search(line.split("//", 1)[0]):
+            hits.append({"line": idx, "rule": "legacy_h3_symbol", "detail": f"use tela::/TELA_*/tela_* instead of '{m.group(0)}'"})
 
         in_ns_scope = all(s == "ns" for s in scope_stack)
         if not is_test_or_tool:
@@ -299,6 +330,8 @@ def scan_cpp_file(
                         low = fname.lower()
                         for tok in {stem, parent}:
                             if len(tok) >= 4 and tok not in ("main", "core", "common", "base", "make", "test", "src", "apps", "host", "cuda"):
+                                if tok == stem and parent == "common" and f"::{stem}" not in text:
+                                    continue
                                 if low.startswith(tok + "_") or low.endswith("_" + tok):
                                     hits.append({"line": idx, "rule": "stutter_name", "detail": f"{fname}() repeats '{tok}'"})
                                     break
@@ -419,6 +452,9 @@ def scan_repo(root: Path, include_tests: bool = False, strict_cosmetic: bool = F
             for idx, line in enumerate(lines, 1):
                 if Path(rel).name != "style_scan.py" and MARKER_RE.search(line):
                     hits.append({"line": idx, "rule": "marker", "detail": line.strip()[:90]})
+                if not rel.startswith("docs/") and Path(rel).name != "style_scan.py":
+                    if m := LEGACY_H3_RE.search(line):
+                        hits.append({"line": idx, "rule": "legacy_h3_symbol", "detail": f"use tela::/TELA_*/tela_* instead of '{m.group(0)}'"})
 
         if hits:
             slice_files[sl].append({"file": rel, "loc": len(lines), "hit_count": len(hits), "hits": hits})
@@ -572,6 +608,17 @@ def main() -> int:
         strict_cosmetic=args.strict_cosmetic,
         diff_base=args.diff_base,
     )
+    scanned = sum(v for k, v in report["totals"].items() if k.endswith("_total_files"))
+    if not scanned:
+        # An empty scan surface is indistinguishable from a clean repo in the totals above:
+        # a mistyped path, an empty checkout, or a `--diff` tree with nothing checked out all
+        # print "0 / 0 dirty files" and exit 0 under --strict. Refuse to call that clean.
+        print(
+            f"style-scan SELF-CHECK FAILED: scanned 0 files under '{report['repo']}' "
+            f"(no file matched slices {report['slices_order']}); refusing to report this as clean.",
+            file=sys.stderr,
+        )
+        return 1
     if args.json_out:
         Path(args.json_out).write_text(json.dumps(report, indent=2))
     if args.markdown:
